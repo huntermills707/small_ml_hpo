@@ -140,6 +140,12 @@ class UserConfig:
         if not isinstance(metric, MetricConfig):
             raise TypeError("'metric' must be a MetricConfig or a dict with name/direction")
 
+        promotion_margin = float(getattr(module, "promotion_margin", 0.0))
+        if promotion_margin < 0:
+            raise ValueError(
+                f"promotion_margin must be non-negative, got {promotion_margin}"
+            )
+
         return UserConfig(
             loader=required("loader"),
             hook=getattr(module, "hook", None),
@@ -153,7 +159,7 @@ class UserConfig:
             early_stopping_rounds=int(required("early_stopping_rounds")),
             experiment_name=getattr(module, "experiment_name", "hpo_template"),
             model_name=getattr(module, "model_name", "hpo_champion"),
-            promotion_margin=float(getattr(module, "promotion_margin", 0.0)),
+            promotion_margin=promotion_margin,
         )
 
 

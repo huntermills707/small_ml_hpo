@@ -46,22 +46,24 @@ def _report_each_round(
         if direction == "minimize":
             if value < state["best_metric"]:
                 state["best_metric"] = value
+                state["best_iteration"] = env.iteration + 1
         else:
             if value > state["best_metric"]:
                 state["best_metric"] = value
+                state["best_iteration"] = env.iteration + 1
         state["last_metric"] = value
         state["last_iteration"] = env.iteration
         # Ray adds "training_iteration" automatically on every report; that
         # counter also counts our final summary report, so boosting_rounds
-        # carries the true round count. best_iteration tracks LightGBM's own
-        # early-stopping bookkeeping (best round so far).
+        # carries the true round count. LightGBM does not populate its own
+        # best_iteration reliably during callbacks, so we track it directly.
         report_value = (
             state["best_metric"] if env.iteration >= num_boost_round - 1 else value
         )
         tune.report({
             metric_name: report_value,
             "boosting_rounds": env.iteration + 1,
-            "best_iteration": int(env.model.best_iteration or (env.iteration + 1)),
+            "best_iteration": state.get("best_iteration", env.iteration + 1),
         })
 
     return callback
@@ -141,6 +143,6 @@ def lightgbm_trial(
     tune.report(
         {metric_name: best_metric,
          "best_iteration": best_iteration,
-         "boosting_rounds": best_iteration,
+         "boosting_rounds": state["last_iteration"] + 1,
          "outcome": "completed"}
     )

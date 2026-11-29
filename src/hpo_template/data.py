@@ -71,6 +71,8 @@ def _window_json(window: Window) -> Any:
 
 def _check_time_column(df: pd.DataFrame, time_col: str) -> None:
     col = df[time_col]
+    if col.isna().any():
+        raise ValueError(f"time column '{time_col}' contains missing values")
     if not (
         pd.api.types.is_numeric_dtype(col)
         or pd.api.types.is_datetime64_any_dtype(col)
@@ -109,7 +111,7 @@ def _hash_frame(h: hashlib._Hash, df: pd.DataFrame, time_col: str) -> None:
     dtypes = {c: str(ordered[c].dtype) for c in columns}
     h.update(json.dumps(dtypes, sort_keys=True).encode("utf-8"))
     hashed = pd.util.hash_pandas_object(ordered, index=False)
-    h.update(hashed.to_numpy(dtype="<u8").tobytes())
+    h.update(hashed.sort_values().to_numpy(dtype="<u8").tobytes())
 
 
 def compute_version(

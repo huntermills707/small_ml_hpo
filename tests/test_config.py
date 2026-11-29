@@ -1,8 +1,10 @@
 """Tests for SessionSettings validation (task 5.3, specs/hpo-modes)."""
 
+from types import SimpleNamespace
+
 import pytest
 
-from hpo_template.config import SessionSettings
+from hpo_template.config import SessionSettings, UserConfig
 
 
 def test_unknown_mode_lists_valid_modes():
@@ -61,3 +63,15 @@ def test_valid_settings_pass():
     SessionSettings(mode="warm", n=2, m=3, budget=8, parents=["s1"],
                     gamma=0.8).validate()
     SessionSettings(mode="fresh", m=8, budget=30).validate()
+
+
+def test_negative_promotion_margin_rejected(tiny_user_config):
+    values = {**vars(tiny_user_config), "promotion_margin": -0.1}
+    with pytest.raises(ValueError, match="promotion_margin"):
+        UserConfig.from_module(SimpleNamespace(**values))
+
+
+def test_promotion_margin_defaults_to_zero(tiny_user_config):
+    values = vars(tiny_user_config).copy()
+    del values["promotion_margin"]
+    assert UserConfig.from_module(SimpleNamespace(**values)).promotion_margin == 0.0

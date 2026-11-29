@@ -7,6 +7,7 @@ import pytest
 
 from hpo_template import promotion, session, tracking
 from hpo_template.config import SessionSettings
+from hpo_template.seeds import canonical_config
 from hpo_template.space import Param, Space
 
 NARROW_SPACE = None  # built per-test from the parent's completed configs
@@ -93,7 +94,12 @@ def test_fresh_warm_greedy_sequence(env):
     assert warm.mode_run == "warm"
     assert len(warm.rows) == 5
     seed_rows = [r for r in warm.rows if r.provenance]
-    assert len(seed_rows) == 2
+    eligible_fresh = {
+        canonical_config(r.config) for r in fresh.rows if r.outcome == "completed"
+    }
+    expected_warm_seeds = min(2, len(eligible_fresh))
+    assert len(seed_rows) == expected_warm_seeds
+    assert warm.seed_shortfall == 2 - expected_warm_seeds
     assert seed_rows[0].provenance["parent_session_id"] == fresh.parent_run_id
     assert warm.promotion.decision in (
         promotion.DECISION_CHALLENGER,
@@ -105,7 +111,12 @@ def test_fresh_warm_greedy_sequence(env):
         user_cfg, tracking_uri=env["uri"],
     )
     assert greedy.mode_run == "greedy"
-    assert len(greedy.rows) == 2
+    eligible_warm = {
+        canonical_config(r.config) for r in warm.rows if r.outcome == "completed"
+    }
+    expected_greedy_seeds = min(2, len(eligible_warm))
+    assert len(greedy.rows) == expected_greedy_seeds
+    assert greedy.seed_shortfall == 2 - expected_greedy_seeds
     assert all(r.outcome == "completed" for r in greedy.rows)
 
     # All three parents are usable seed sources.

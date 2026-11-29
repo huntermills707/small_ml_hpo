@@ -2,6 +2,9 @@
 
 import dataclasses
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -285,16 +288,23 @@ def test_unscorable_metric_rejected_before_session(tmp_path, tiny_user_config):
         )
 
 
-def test_iteration_aliases_do_not_override_refit_length(env):
-    # num_iterations in fixed_params would beat lgb.train's num_boost_round
-    # argument; the refit must strip it so the selected length wins.
-    fixed = {**env["user_cfg"].fixed_params, "num_iterations": 100}
-    cfg = dataclasses.replace(env["user_cfg"], fixed_params=fixed)
+@pytest.mark.parametrize("alias", sorted(promotion.ITER_COUNT_ALIASES))
+def test_iteration_aliases_do_not_override_refit_length(env, alias):
+    fixed = {**env["user_cfg"].fixed_params, alias: 100}
     booster = promotion.refit(
-        GOOD, env["data"], fixed_params=cfg.fixed_params,
+        GOOD, env["data"], fixed_params=fixed,
         metric_name="rmse", length=5, seed=0,
     )
     assert booster.num_trees() == 5
+
+
+def test_iteration_aliases_do_not_override_validation_fit_length(env):
+    fixed = {**env["user_cfg"].fixed_params, "num_rounds": 100}
+    length = promotion.determine_training_length(
+        GOOD, env["data"], rows=[], fixed_params=fixed, metric_name="rmse",
+        num_boost_round=7, early_stopping_rounds=1000, seed=0,
+    )
+    assert length == 7
 
 
 def test_get_champion_propagates_unexpected_errors(env):
@@ -326,3 +336,69 @@ def test_alias_moves_only_after_tags_written(env):
         client.set_model_version_tag = real_set_tag
     # the champion alias must still point at the previous version
     assert client.get_model_version_by_alias(MODEL, "champion").version == original
+
+
+def test_parent_logging_failure_leaves_champion_alias_unchanged(env, monkeypatch):
+    _run(env, [row(GOOD, 1.0)], _settings())
+    client = env["client"]
+    original = client.get_model_version_by_alias(MODEL, "champion").version
+    real_log_param = client.log_param
+
+    def failing_log_param(run_id, key, value):
+        if key == "promotion_decision":
+            raise RuntimeError("parent log failed")
+        return real_log_param(run_id, key, value)
+
+    monkeypatch.setattr(client, "log_param", failing_log_param)
+    with pytest.raises(RuntimeError, match="parent log failed"):
+        _run(env, [row(BAD, 2.0, trial="t1")], _settings())
+    assert client.get_model_version_by_alias(MODEL, "champion").version == original
+
+
+def test_overlapping_promotions_are_serialized(env, monkeypatch):
+    client = env["client"]
+    parents = [client.create_run(env["exp_id"]).info.run_id for _ in range(2)]
+    real_get_champion = promotion.get_champion
+    guard = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def slow_get_champion(*args, **kwargs):
+        nonlocal active, max_active
+        with guard:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time.sleep(0.1)
+            return real_get_champion(*args, **kwargs)
+        finally:
+            with guard:
+                active -= 1
+
+    monkeypatch.setattr(promotion, "get_champion", slow_get_champion)
+    barrier = threading.Barrier(2)
+
+    def promote(parent_run_id, config, trial_id):
+        barrier.wait()
+        return promotion.run(
+            client,
+            parent_run_id=parent_run_id,
+            model_name=MODEL,
+            rows=[row(config, 1.0, trial=trial_id)],
+            data=env["data"],
+            user_cfg=env["user_cfg"],
+            space=env["space"],
+            settings=_settings(),
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(promote, parents[0], GOOD, "t1")
+        second = pool.submit(promote, parents[1], BAD, "t2")
+        outcomes = [first.result(), second.result()]
+
+    assert max_active == 1
+    assert sum(o.decision == promotion.DECISION_FIRST for o in outcomes) == 1
+    assert all(o.decision != promotion.DECISION_NO_BASELINE for o in outcomes)
+    alias = client.get_model_version_by_alias(MODEL, "champion")
+    assert alias.version == max(o.champion_version for o in outcomes)
+    assert json.loads(alias.tags["config"]) == GOOD

@@ -103,21 +103,28 @@ class TrialRecorder(tune.Callback):
         self.records: list[TrialRecord] = []
         self._by_id: dict[str, TrialRecord] = {}
 
+    def _record(self, trial: Any) -> TrialRecord:
+        trial_id = str(trial.trial_id)
+        rec = self._by_id.get(trial_id)
+        if rec is None:
+            rec = TrialRecord(
+                trial_id=trial_id,
+                number=len(self.records),
+                config=dict(trial.config),
+            )
+            self.records.append(rec)
+            self._by_id[trial_id] = rec
+        return rec
+
     def on_trial_start(self, iteration: int, trials: Any, trial: Any, **info: Any) -> None:
-        rec = TrialRecord(
-            trial_id=str(trial.trial_id),
-            number=len(self.records),
-            config=dict(trial.config),
-        )
-        self.records.append(rec)
-        self._by_id[rec.trial_id] = rec
+        self._record(trial)
 
     def on_trial_result(self, iteration: int, trials: Any, trial: Any,
                         result: dict[str, Any], **info: Any) -> None:
-        self._by_id[str(trial.trial_id)].results.append(dict(result))
+        self._record(trial).results.append(dict(result))
 
     def on_trial_error(self, iteration: int, trials: Any, trial: Any, **info: Any) -> None:
-        self._by_id[str(trial.trial_id)].error = True
+        self._record(trial).error = True
 
     def on_trial_complete(self, iteration: int, trials: Any, trial: Any, **info: Any) -> None:
         pass

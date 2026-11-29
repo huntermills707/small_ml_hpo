@@ -105,6 +105,28 @@ def test_parent_run_status_finished_and_failed(client, open_kwargs):
     assert "promotion blew up" in run.data.tags["hpo.error"]
 
 
+def test_open_parent_initialization_error_marks_run_failed(
+    client, open_kwargs, monkeypatch
+):
+    def fail_log_param(*args, **kwargs):
+        raise RuntimeError("parameter store failed")
+
+    monkeypatch.setattr(client, "log_param", fail_log_param)
+    experiment_id = client.get_experiment_by_name(EXPERIMENT).experiment_id
+    with pytest.raises(RuntimeError, match="parameter store failed"):
+        tracking.open_parent(
+            client, experiment_id,
+            settings=open_kwargs["settings"],
+            parent_ids=open_kwargs["parent_ids"],
+            user_cfg=open_kwargs["user_cfg"],
+            space=open_kwargs["space"],
+        )
+    runs = client.search_runs([experiment_id])
+    assert len(runs) == 1
+    assert runs[0].info.status == "FAILED"
+    assert "parameter store failed" in runs[0].data.tags["hpo.error"]
+
+
 # --- 6.2 child runs and the trials table ------------------------------------
 
 def _run_session(client, tracking_uri, tmp_path, tiny_user_config, tiny_prepared):

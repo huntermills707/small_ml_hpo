@@ -28,6 +28,7 @@ metric = MetricConfig(name="rmse", direction="minimize")
 fixed_params = {
     "objective": "regression",
     "metric": "rmse",
+    "bagging_freq": 1,
     "verbosity": -1,
 }
 

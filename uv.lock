@@ -593,6 +593,7 @@ name = "hpo-template"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "filelock" },
     { name = "lightgbm" },
     { name = "mlflow" },
     { name = "optuna" },
@@ -608,6 +609,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "filelock", specifier = ">=4,<5" },
     { name = "lightgbm", specifier = ">=4,<5" },
     { name = "mlflow", specifier = ">=3.18,<4" },
     { name = "optuna", specifier = ">=5,<6" },

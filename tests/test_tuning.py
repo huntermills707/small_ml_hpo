@@ -1,5 +1,7 @@
 """Tests for trainable.py and tuning.py (tasks 5.1-5.2)."""
 
+from types import SimpleNamespace
+
 import pytest
 from ray import tune
 
@@ -8,7 +10,7 @@ from hpo_template.config import SessionSettings
 from hpo_template.seeds import Candidate
 from hpo_template.space import to_tune
 from hpo_template.trainable import lightgbm_trial
-from hpo_template.tuning import build_searcher, run_tuning
+from hpo_template.tuning import TrialRecorder, build_searcher, run_tuning
 from tests.conftest import good_seed
 
 
@@ -153,6 +155,15 @@ def test_fresh_prunes_clearly_bad_config(
 
 # --- review regressions ------------------------------------------------------
 
+def test_error_before_start_creates_one_failed_record():
+    recorder = TrialRecorder()
+    trial = SimpleNamespace(trial_id="abc123", config=good_seed())
+    recorder.on_trial_error(0, [], trial)
+    recorder.on_trial_start(0, [], trial)
+    assert len(recorder.records) == 1
+    assert recorder.records[0].outcome(30) == "failed"
+
+
 def test_mae_metric_trials_complete(tiny_prepared, tiny_space, tmp_path):
     """LightGBM canonicalizes mae->l1; trials must still report and complete."""
     from hpo_template.config import MetricConfig, UserConfig
@@ -275,3 +286,24 @@ def test_full_length_trial_records_best_metric(tiny_prepared, tiny_user_config,
         num_boost_round=30,
     )
     assert rows[0].best_iteration == rec.best_iteration
+
+
+def test_full_length_asha_trial_records_best_round(
+    tiny_prepared, tiny_user_config, tmp_path
+):
+    import dataclasses
+
+    cfg = dataclasses.replace(tiny_user_config, early_stopping_rounds=1000)
+    settings = SessionSettings(
+        mode="warm", n=1, m=0, budget=1, parents=["s1"]
+    )
+    _, recorder = run_tuning(
+        "warm", cfg, tiny_prepared, settings, [_candidate(good_seed())],
+        run_config=_run_config(tmp_path, "full_length_asha"),
+    )
+    rec = recorder.records[0]
+    assert rec.outcome(30) == "completed"
+    reports = [r for r in rec.results if "rmse" in r and "outcome" not in r]
+    best_report = min(reports, key=lambda r: r["rmse"])
+    assert rec.best_iteration == best_report["boosting_rounds"]
+    assert rec.metric_value("rmse") == best_report["rmse"]

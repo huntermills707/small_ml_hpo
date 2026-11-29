@@ -116,6 +116,18 @@ def test_parent_id_order_does_not_matter():
            [(c.session_id, c.age, c.effective_score) for c in sel_b.seeds]
 
 
+def test_timestamp_ties_are_order_independent():
+    sessions = [
+        (meta("s1"), [row("t1", 1.0, config=cfg(0.01))]),
+        (meta("s2"), [row("t2", 1.0, config=cfg(0.02))]),
+    ]
+    first = select_seeds(sessions, n=1, gamma=0.8, space=SPACE)
+    second = select_seeds(list(reversed(sessions)), n=1, gamma=0.8, space=SPACE)
+    assert [(c.session_id, c.age) for c in first.seeds] == [
+        (c.session_id, c.age) for c in second.seeds
+    ]
+
+
 def test_invalid_gamma_rejected():
     sessions = [(meta("s1"), [row("t1", 1.0)])]
     for bad in (0.0, -0.5, 1.5):
@@ -217,6 +229,29 @@ def test_added_defaults_filled_into_seeds():
         defaults_by_session={"s1": {"bagging_fraction": 1.0}},
     )
     assert sel.seeds[0].config["bagging_fraction"] == 1.0
+
+
+def test_defaults_resolved_before_deduplication():
+    wider = Space([
+        *SPACE,
+        Param("bagging_fraction", "float", low=0.5, high=1.0, default=1.0),
+    ])
+    without_default = row("t1", 1.0, config=cfg(0.05))
+    with_default = row(
+        "t2", 1.0, config={**cfg(0.05), "bagging_fraction": 1.0}
+    )
+    sessions = [
+        (meta("s_old", days=-1), [without_default]),
+        (meta("s_new"), [with_default]),
+    ]
+    sel = select_seeds(
+        sessions, n=2, gamma=0.8, space=wider,
+        defaults_by_session={"s_old": {"bagging_fraction": 1.0}},
+    )
+    assert len(sel.seeds) == 1
+    assert sel.seeds[0].session_id == "s_new"
+    assert sel.seeds[0].effective_score == 1.0
+    assert sel.shortfall == 1
 
 
 def test_n_must_be_positive():

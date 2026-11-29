@@ -11,11 +11,15 @@ the champion by more than a configurable margin.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import lightgbm as lgb
+from filelock import FileLock
 
 from hpo_template.data import PreparedData
 from hpo_template.seeds import OUTCOME_COMPLETED, TrialRow, canonical_config
@@ -27,9 +31,20 @@ CHAMPION_ALIAS = "champion"
 # precedence over the num_boost_round function argument, so they must be
 # stripped when the caller's chosen training length must win.
 ITER_COUNT_ALIASES = frozenset({
-    "num_iterations", "num_iteration", "n_iter", "num_trees", "n_estimators",
+    "num_iterations", "num_iteration", "n_iter", "num_tree", "num_trees",
+    "num_round", "num_rounds", "nrounds", "num_boost_round", "n_estimators",
     "max_iter",
 })
+
+
+def _promotion_lock(model_name: str) -> FileLock:
+    import mlflow
+
+    identity = f"{mlflow.get_tracking_uri()}\0{model_name}"
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    path = Path(tempfile.gettempdir()) / "hpo-template-locks" / f"{digest}.lock"
+    return FileLock(path)
+
 
 SUPPORTED_TEST_METRICS = ("rmse", "mae", "mse", "r2", "l1", "l2")
 
@@ -267,7 +282,7 @@ def beats(challenger: float, champion: float, margin: float, direction: str) -> 
     )
 
 
-def run(
+def _run_unlocked(
     client: Any,
     *,
     parent_run_id: str,
@@ -281,8 +296,7 @@ def run(
     """Run promotion for one session; returns the outcome it records.
 
     First promotions and promotions without a baseline do no comparison, so
-    their test scores are None. Any error raises before the registry is
-    touched.
+    their test scores are None. The caller holds the per-model promotion lock.
     """
     import mlflow
 
@@ -389,7 +403,6 @@ def run(
     client.set_model_version_tag(model_name, version, "champion_test_score",
                                  str(champion_test))
     client.set_model_version_tag(model_name, version, "decision", decision)
-    client.set_registered_model_alias(model_name, CHAMPION_ALIAS, version)
 
     client.log_param(parent_run_id, "promotion_decision", decision)
     client.log_param(parent_run_id, "challenger_test_score",
@@ -398,6 +411,7 @@ def run(
                      "null" if champion_test is None else champion_test)
     client.log_param(parent_run_id, "promotion_margin", margin)
     client.log_param(parent_run_id, "champion_version", version)
+    client.set_registered_model_alias(model_name, CHAMPION_ALIAS, version)
 
     return PromotionOutcome(
         decision=decision,
@@ -408,3 +422,28 @@ def run(
         config=winner_cfg,
         training_length=length,
     )
+
+
+def run(
+    client: Any,
+    *,
+    parent_run_id: str,
+    model_name: str,
+    rows: list[TrialRow],
+    data: PreparedData,
+    user_cfg: Any,
+    space: Space,
+    settings: Any,
+) -> PromotionOutcome:
+    """Compare and publish atomically with respect to other local sessions."""
+    with _promotion_lock(model_name):
+        return _run_unlocked(
+            client,
+            parent_run_id=parent_run_id,
+            model_name=model_name,
+            rows=rows,
+            data=data,
+            user_cfg=user_cfg,
+            space=space,
+            settings=settings,
+        )

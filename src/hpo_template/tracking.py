@@ -100,19 +100,26 @@ def open_parent(
 
     run = client.create_run(experiment_id, tags=tags)
     run_id = run.info.run_id
-    client.log_param(run_id, "requested_mode", settings.mode)
-    client.log_param(run_id, "n", settings.n)
-    client.log_param(run_id, "m", settings.m)
-    client.log_param(run_id, "budget", settings.budget)
-    client.log_param(run_id, "gamma", settings.gamma)
-    client.log_param(run_id, "metric_name", user_cfg.metric.name)
-    client.log_param(run_id, "metric_direction", user_cfg.metric.direction)
-    client.log_param(run_id, "space_fingerprint", space.fingerprint())
-    client.log_param(run_id, "num_boost_round", user_cfg.num_boost_round)
-    if prepared is not None:
-        client.log_param(run_id, "data_version", prepared.version)
-        if prepared.label is not None:
-            client.log_param(run_id, "data_label", prepared.label)
+    try:
+        client.log_param(run_id, "requested_mode", settings.mode)
+        client.log_param(run_id, "n", settings.n)
+        client.log_param(run_id, "m", settings.m)
+        client.log_param(run_id, "budget", settings.budget)
+        client.log_param(run_id, "gamma", settings.gamma)
+        client.log_param(run_id, "metric_name", user_cfg.metric.name)
+        client.log_param(run_id, "metric_direction", user_cfg.metric.direction)
+        client.log_param(run_id, "space_fingerprint", space.fingerprint())
+        client.log_param(run_id, "num_boost_round", user_cfg.num_boost_round)
+        if prepared is not None:
+            client.log_param(run_id, "data_version", prepared.version)
+            if prepared.label is not None:
+                client.log_param(run_id, "data_label", prepared.label)
+    except BaseException as exc:
+        try:
+            fail_parent(client, run_id, exc)
+        except BaseException:
+            pass
+        raise
     return run_id
 
 

@@ -118,7 +118,11 @@ def _ranks(rows: list[TrialRow], direction: str) -> list[int]:
 
 def _ages(sessions: list[tuple[SessionMeta, list[TrialRow]]]) -> dict[str, int]:
     """Age by start time among the named sessions: 0 = most recent."""
-    ordered = sorted(sessions, key=lambda s: s[0].start_time, reverse=True)
+    ordered = sorted(
+        sessions,
+        key=lambda s: (s[0].start_time, s[0].session_id),
+        reverse=True,
+    )
     return {meta.session_id: i for i, (meta, _) in enumerate(ordered)}
 
 
@@ -160,11 +164,15 @@ def select_seeds(
     for c in candidates:
         c.effective_score = c.percentile * (gamma ** c.age)
 
-    # 4. de-duplication by canonical config; keep the best effective score.
+    # 4. merge defaults, then de-duplicate by the resulting canonical config.
     best: dict[str, Candidate] = {}
     order: list[str] = []
     for c in candidates:
-        key = canonical_config(c.config)
+        config = dict(c.config)
+        for name, value in defaults_by_session.get(c.session_id, {}).items():
+            config.setdefault(name, value)
+        c.config = config
+        key = canonical_config(config)
         if key not in best:
             best[key] = c
             order.append(key)
@@ -182,11 +190,7 @@ def select_seeds(
     kept: list[Candidate] = []
     for key in order:
         c = best[key]
-        defaults = defaults_by_session.get(c.session_id, {})
-        config = dict(c.config)
-        for name, value in defaults.items():
-            config.setdefault(name, value)
-        offender = space.config_offender(config)
+        offender = space.config_offender(c.config)
         if offender is not None:
             drops.append(
                 SeedDrop(
@@ -197,7 +201,6 @@ def select_seeds(
                 )
             )
             continue
-        c.config = config  # defaults merged into the seed
         kept.append(c)
 
     # 6. top-n cut: effective score, then younger session, then better rank.

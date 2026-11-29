@@ -74,6 +74,17 @@ def test_hook_removing_required_column_fails():
                          target_col="cnt", hook=hook)
 
 
+def test_missing_time_value_rejected_after_hook():
+    def hook(df: pd.DataFrame) -> pd.DataFrame:
+        result = df.copy()
+        result.loc[0, "month"] = np.nan
+        return result
+
+    with pytest.raises(ValueError, match="month"):
+        prepare_snapshot(month_frame(), ONE_MONTH, time_col="month",
+                         target_col="cnt", hook=hook)
+
+
 # --- 3.2 data version ------------------------------------------------------
 
 def test_same_input_same_version():
@@ -182,3 +193,12 @@ def test_version_requires_matching_split_config():
     direct = compute_version(prepared.train, prepared.val, prepared.test,
                              ONE_MONTH, "month")
     assert direct == prepared.version
+
+
+def test_signed_zero_rows_are_order_independent():
+    train = pd.DataFrame({"month": [1, 1], "x": [-0.0, 0.0], "cnt": [1, 1]})
+    val = pd.DataFrame({"month": [2], "x": [1.0], "cnt": [2]})
+    test = pd.DataFrame({"month": [3], "x": [2.0], "cnt": [3]})
+    first = compute_version(train, val, test, ONE_MONTH, "month")
+    second = compute_version(train.iloc[::-1], val, test, ONE_MONTH, "month")
+    assert first == second
