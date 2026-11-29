@@ -1,10 +1,10 @@
-# Spec Delta
+# model-promotion Specification
 
 ## Purpose
 
 Decides after each session whether the best new config replaces the current champion, by refitting both on the current snapshot and comparing them on test data that the search never saw.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Challenger selection
 After a session's trials finish, the challenger SHALL be the completed trial with the best validation metric in the session's direction. If no trial completed, the session SHALL fail without any promotion.
@@ -50,11 +50,11 @@ When the registry has no champion, the challenger SHALL be refit and registered 
 - **THEN** its challenger is refit, registered and marked champion, and the session records the decision "first promotion"
 
 ### Requirement: Champion config must be runnable
-The champion's config SHALL be considered runnable only if its hyperparameter names match the current search space, after any declared defaults are filled in under the `defaults` policy. Values outside the current bounds SHALL NOT make it unrunnable. If the champion's config is not runnable, the session SHALL fail at the promotion step with an error, unless the user explicitly allows promotion without a baseline.
+The champion's config SHALL be considered runnable only if its hyperparameter names match the current search space, after any declared defaults are filled in under the `defaults` policy. Values outside the current bounds SHALL NOT make it unrunnable. If the champion's config is not runnable, the session SHALL fail with an error, unless the user explicitly allows promotion without a baseline.
 
 #### Scenario: Champion uses a removed hyperparameter
 - **WHEN** the champion's config contains a hyperparameter that the current space no longer has, and promotion without a baseline is not allowed
-- **THEN** the session fails at the promotion step with an error naming the hyperparameter, and the registry is unchanged
+- **THEN** the session fails before any trial runs, with an error naming the hyperparameter, and the registry is unchanged
 
 #### Scenario: Promotion without a baseline allowed
 - **WHEN** the champion's config is not runnable and the user has allowed promotion without a baseline
@@ -63,6 +63,13 @@ The champion's config SHALL be considered runnable only if its hyperparameter na
 #### Scenario: Champion value outside current bounds
 - **WHEN** the champion's `learning_rate` lies outside the current, narrower range
 - **THEN** the champion's config is still refit and compared
+
+### Requirement: Runnability checked before tuning
+The system SHALL check whether the champion's config is runnable before any trial runs, and SHALL check again at the promotion step.
+
+#### Scenario: Forced fresh start with an unrunnable champion
+- **WHEN** a warm session is forced to a fresh start because a hyperparameter the champion used was removed, and promotion without a baseline is not allowed
+- **THEN** the session fails before any trial runs, with an error naming the hyperparameter, and no trials are recorded
 
 ### Requirement: Champion version carries its full config
 Every registered version SHALL store the complete resolved config used to train it, the data version it was trained on, the session that produced it, and both test scores from its comparison.

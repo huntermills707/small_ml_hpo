@@ -1,0 +1,35 @@
+[project]
+name = "hpo-template"
+version = "0.1.0"
+description = "Small-data HPO template: Ray Tune + Optuna (TPE/ASHA) + MLflow, with fresh / warm / greedy retraining modes and champion-challenger promotion"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+# The code and tests are written against Ray 2.60's trainable/reporting
+# behavior and MLflow 3.x's client API; keep the bounds tight so a library
+# upgrade fails loudly at resolution time instead of mid-session.
+dependencies = [
+    "ray[tune]>=2.60,<2.61",
+    "optuna>=5,<6",
+    "mlflow>=3.18,<4",
+    "lightgbm>=4,<5",
+    "pandas>=2,<4",
+    "scikit-learn>=1.3,<2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=7.4",
+]
+
+[project.scripts]
+hpo = "hpo_template.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hpo_template"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
