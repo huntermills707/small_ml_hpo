@@ -1,0 +1,9 @@
+.venv/
+old/
+openspec/
+mlruns/
+**/__pycache__/
+*.pyc
+.git/
+.ray/
+demo/data/

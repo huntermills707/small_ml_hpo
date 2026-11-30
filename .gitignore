@@ -223,3 +223,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# old junk
+old/
+
+# Template runtime state
+mlruns/
+mlartifacts/
+demo/data/
+demo_runs/

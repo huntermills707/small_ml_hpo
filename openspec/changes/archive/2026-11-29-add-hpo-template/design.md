@@ -66,13 +66,15 @@ tests/
 OptunaSearch(
     space=to_tune(space), metric=..., mode=...,
     points_to_evaluate=seeds,                          # empty for fresh
-    sampler=TPESampler(n_startup_trials=len(seeds) + m, seed=..., constant_liar=True),
+    sampler=_StartupTPESampler(
+        startup_proposals=len(seeds) + m,              # proposal-based
+        seed=..., constant_liar=True),
 )
 wrapped in ConcurrencyLimiter(max_concurrent=K)
 ```
-Ray enqueues `points_to_evaluate` into the Optuna study, and enqueued trials count toward TPE's random-startup threshold (`n_startup_trials`). Setting the threshold to `len(seeds) + m` therefore gives seeds first, then `m` random trials, then TPE. `constant_liar` keeps TPE useful when trials run in parallel.
+Ray enqueues `points_to_evaluate` into the Optuna study, so the seeds are the first ``len(seeds)`` *proposed* trials. Optuna 5.x's own ``n_startup_trials`` counts **completed** trials, not proposals, so at concurrency ``K`` up to ``K-1`` extra random trials would slip in — violating the spec's proposal-order boundary. ``_StartupTPESampler`` therefore gates on ``trial.number`` (assigned at ``ask()``, i.e. in proposal order; enqueued seeds get the first numbers): it samples randomly while ``trial.number < len(seeds) + m`` and delegates to TPE from then on, with the parent threshold at 0. ``constant_liar`` keeps TPE useful when trials run in parallel.
 
-**Why:** this uses one searcher for both fresh and warm and needs no custom sampler. The count is `len(seeds)` rather than `n`, because seed selection may come up short (see the seed-selection spec). Alternative considered: running seeds and random trials as a separate grid, then TPE in a second Tuner. That splits the session into two Ray runs and two sets of results to merge.
+**Why:** this uses one searcher for both fresh and warm and needs no custom scheduler; it is the fallback anticipated in the risks below, promoted to the primary mechanism after measuring Optuna 5.1's behavior.
 
 **Ordering caveat:** with `max_concurrent = K > 1`, trial *proposal* follows the order seeds, random, TPE, but trial *completion* can interleave. That's acceptable: the spec constrains the order in which trials are proposed.
 
@@ -138,6 +140,7 @@ Both refit models are scored on the test set. Promotion is decided by `promotion
 session.run(settings):
   validate settings (mode, n/m/budget, gamma, parents)           -> reject early
   open parent run (status RUNNING)
+  promotion.require_runnable_baseline(registry, space, policy)   -> fail before tuning
   data   = data.prepare(loader, hook, split cfg)                 -> log version, schema
   if mode in (warm, greedy):
       parents = tracking.load_parents(ids)
@@ -151,21 +154,25 @@ session.run(settings):
 ```
 Datasets are passed to trials through `tune.with_parameters`, which places them in the Ray object store once instead of copying them into every trial.
 
-### D12. Python version pinned below the system's 3.14
+The champion-runnable check runs before tuning because it depends only on the registry and the current space. Without it, a forced-fresh session after a hyperparameter is removed would spend its whole budget and then fail at promotion. `promotion.run` repeats the check, since the registry can change during the session.
 
-`pyproject.toml` pins `requires-python` to the newest version for which Ray publishes wheels (3.12 is the expected choice; confirm at implementation time). `uv` installs that interpreter. Lower bounds: `ray[tune]>=2.9`, `optuna>=3.5`, `mlflow>=2.9` (aliases), `lightgbm>=4`, `pandas>=2`, `scikit-learn>=1.3` (for `fetch_openml`).
+### D12. Python and library versions pinned
 
-**Why:** Ray often lags behind new Python releases. Pinning avoids a broken first install.
+`pyproject.toml` pins `requires-python = ">=3.13,<3.14"`: 3.13 is the newest version for which Ray publishes wheels (confirmed at implementation time), and `uv` installs that interpreter. Libraries are pinned to the major or minor versions the code was written against: `ray[tune]>=2.60,<2.61`, `optuna>=5,<6`, `mlflow>=3.18,<4`, `lightgbm>=4,<5`, `pandas>=2,<4`, `scikit-learn>=1.3,<2` (for `fetch_openml`).
+
+**Why:** Ray often lags behind new Python releases, so pinning Python avoids a broken first install. The tight Ray range is deliberate: trial outcome classification depends on how Ray 2.60 stops trials (`SystemExit` inside `tune.report`, see D5), so an upgrade should fail at dependency resolution rather than misclassify trials mid-session.
 
 ### D13. Demo dataset loading
 
-`demo/bike_snapshots.py` downloads the hourly Bike Sharing data once, through `sklearn.datasets.fetch_openml` with a local `data_home`, and caches it. It builds a time column from year, month and hour, plus day if the version found has it. Month index is computed as `(year - first_year) * 12 + month`. Snapshot `k` keeps month indexes 1 to `k`. Target: hourly rental count. Metric: RMSE, minimized.
+`demo/bike_snapshots.py` downloads the hourly Bike Sharing data once, through `sklearn.datasets.fetch_openml` (dataset 42712) with a local `data_home`, and caches it as `hour.csv`. Month index is computed as `(year - first_year) * 12 + month`, and sessions split on it, so the one-month windows fall exactly on month boundaries. Snapshot `k` keeps month indexes 1 to `k`. Target: hourly rental count. Metric: RMSE, minimized.
 
-**Fallback:** if the OpenML version lacks usable date fields, use the UCI hourly CSV (`hour.csv`), which has a full date column, cached the same way. The choice is made at implementation time; the loader interface doesn't change.
+As implemented: OpenML 42712 is read with `parser="liac-arff"`, because scikit-learn's default pandas ARFF parser fails on its boolean categories under pandas 3. Its columns are mapped onto the UCI schema: label codes for season, weather and the booleans, and UCI's scaling for temperature, feel-temperature and wind speed. The result reproduces the UCI CSV exactly, so both sources give the same snapshots and data versions.
+
+**Fallback:** if the OpenML download or mapping fails, use the UCI hourly CSV, cached the same way. The loader interface doesn't change.
 
 ## Risks / Trade-offs
 
-- **[Enqueued Optuna trials may not count toward `n_startup_trials` in some version]** → A unit test with a tiny study checks the seeds, then random, then TPE order (D3). If the behavior differs, wrap the TPE sampler so it samples randomly for the first `len(seeds) + m` trials.
+- **[Enqueued Optuna trials may not count toward `n_startup_trials` in some version]** → Confirmed against Optuna 5.1: its startup check counts completed trials, not proposals. Resolved by `_StartupTPESampler`, which gates on `trial.number` so the seeds → random → TPE boundary holds in proposal order at any concurrency (D3). A simulated-concurrency test drives the searcher in batches and asserts the boundary at several concurrencies.
 - **[Ray Tune API changes (`tune.report` vs. `train.report`, callback locations)]** → Ray calls live only in `trainable.py` and `tuning.py`, with the Ray version range pinned (D5, D12).
 - **[`hash_pandas_object` output could change across pandas versions, giving a new data version for identical data]** → Record the pandas version on each parent run. A spurious new version only causes re-evaluation, which is already the default, so it's safe, just slower.
 - **[A single refit per candidate makes promotion noisy]** → Same seed for both refits, a configurable margin, and both scores recorded so users can judge. Averaging over several seeds is a possible later addition.
@@ -181,5 +188,5 @@ None. This is a new project with no existing users or data.
 
 ## Open Questions
 
-- Default ASHA settings (`grace_period`, `reduction_factor`) and the demo's per-session budget. Tune these once the demo runs, aiming for a few minutes per session on a laptop.
+- ~~Default ASHA settings and the demo's per-session budget.~~ Resolved: `grace_period = 10`, `reduction_factor = 3` and `max_concurrent = 4` (`config.py`). The demo uses budgets of 10–12 trials per session, about 35 seconds per session on a laptop CPU (the four-session demo took 137 s).
 - Whether to also register the losing candidate under a `challenger` alias for inspection. This doesn't affect promotion behavior and can be added later.
