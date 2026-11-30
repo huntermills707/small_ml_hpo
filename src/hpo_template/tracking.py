@@ -147,8 +147,10 @@ def finish_parent(client: Any, run_id: str) -> None:
 
 def fail_parent(client: Any, run_id: str, error: BaseException | str) -> None:
     text = str(error)
-    client.set_tag(run_id, "hpo.error", text[:4000])
-    client.set_terminated(run_id, status="FAILED")
+    try:
+        client.set_tag(run_id, "hpo.error", text[:4000])
+    finally:
+        client.set_terminated(run_id, status="FAILED")
 
 
 def mlflow_run_config(tracking_uri: str, experiment_name: str, parent_run_id: str) -> Any:
@@ -156,7 +158,13 @@ def mlflow_run_config(tracking_uri: str, experiment_name: str, parent_run_id: st
     from ray import tune
     from ray.air.integrations.mlflow import MLflowLoggerCallback
 
-    callback = MLflowLoggerCallback(
+    class PrestartSafeMLflowLoggerCallback(MLflowLoggerCallback):
+        def log_trial_end(self, trial: Any, failed: bool = False) -> None:
+            if trial not in self._trial_runs:
+                self.log_trial_start(trial)
+            super().log_trial_end(trial, failed=failed)
+
+    callback = PrestartSafeMLflowLoggerCallback(
         tracking_uri=tracking_uri,
         experiment_name=experiment_name,
         tags={

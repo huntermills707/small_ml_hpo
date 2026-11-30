@@ -7,7 +7,7 @@ import pytest
 
 from hpo_template import tracking
 from hpo_template.config import MetricConfig, SessionSettings, UserConfig
-from hpo_template.tuning import run_tuning
+from hpo_template.tuning import TrialRecorder, _with_recorder, run_tuning
 from hpo_template.seeds import Candidate
 from tests.conftest import good_seed
 
@@ -127,7 +127,51 @@ def test_open_parent_initialization_error_marks_run_failed(
     assert "parameter store failed" in runs[0].data.tags["hpo.error"]
 
 
+def test_fail_parent_terminates_when_error_tagging_fails(client, monkeypatch):
+    run_id = client.create_run(
+        client.get_experiment_by_name(EXPERIMENT).experiment_id
+    ).info.run_id
+
+    def fail_set_tag(*args, **kwargs):
+        raise RuntimeError("tag store failed")
+
+    monkeypatch.setattr(client, "set_tag", fail_set_tag)
+    with pytest.raises(RuntimeError, match="tag store failed"):
+        tracking.fail_parent(client, run_id, "original error")
+    assert client.get_run(run_id).info.status == "FAILED"
+
+
 # --- 6.2 child runs and the trials table ------------------------------------
+
+def test_prestart_error_finishes_child_through_full_callback_chain(
+    client, tracking_uri
+):
+    experiment_id = client.get_experiment_by_name(EXPERIMENT).experiment_id
+    parent_id = client.create_run(experiment_id).info.run_id
+    recorder = TrialRecorder()
+    run_config = _with_recorder(
+        tracking.mlflow_run_config(tracking_uri, EXPERIMENT, parent_id), recorder
+    )
+    run_config.callbacks[0].setup()
+
+    class FakeTrial:
+        trial_id = "prestart"
+        config = good_seed()
+
+        def __str__(self):
+            return f"trainable_{self.trial_id}"
+
+    trial = FakeTrial()
+    for callback in run_config.callbacks:
+        callback.on_trial_error(0, [], trial)
+
+    children = tracking.child_runs(client, parent_id)
+    assert len(children) == 1
+    assert children[0].info.status == "FAILED"
+    assert children[0].data.tags["mlflow.parentRunId"] == parent_id
+    assert len(recorder.records) == 1
+    assert recorder.records[0].outcome(30) == "failed"
+
 
 def _run_session(client, tracking_uri, tmp_path, tiny_user_config, tiny_prepared):
     exp_id = client.get_experiment_by_name(EXPERIMENT).experiment_id
