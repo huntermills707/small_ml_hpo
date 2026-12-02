@@ -124,6 +124,26 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
         self.grace_period = grace_period
         self.reduction_factor = reduction_factor
 
+    @property
+    def _estimator_type(self) -> str | None:
+        return getattr(self.estimator, "_estimator_type", None)
+
+    def __sklearn_tags__(self) -> Any:
+        return self.estimator.__sklearn_tags__()
+
+    def _clear_fitted_state(self) -> None:
+        for name in (
+            "cv_results_", "best_params_", "best_score_", "best_index_",
+            "n_trials_", "scorer_", "parent_run_id_", "mode_run_",
+            "fallback_reason_", "data_version_", "best_estimator_",
+            "_refit_performed", "_client", "_tracking_uri", "_rows",
+            "_fit_data", "_refit_seed", "_refit_config", "_stepwise",
+            "_best_training_length", "_scorer_description",
+            "_promotion_snapshot", "_test_digests", "_score_calls",
+            "_last_test_score", "_promoted", "_promotion_outcome",
+        ):
+            self.__dict__.pop(name, None)
+
     # --- validation -----------------------------------------------------------
 
     def _validate_parameters(self) -> None:
@@ -239,6 +259,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
 
     def fit(self, X: Any, y: Any = None, groups: Any = None) -> "HPOSearchCV":
         """Run one session on (X, y); see the class docstring."""
+        self._clear_fitted_state()
         # 1. Validate everything before anything is recorded.
         self._validate_parameters()
         cv_ = check_cv(cv=self.cv, y=y, classifier=is_classifier(self.estimator))
@@ -386,13 +407,24 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
                 else:
                     best_estimator.fit(X, y)
 
-            # 9. Finish the parent run; fitted attributes are set only after.
+            # 9. Prepare every fitted result before completing the parent run.
+            cv_results = self._build_cv_results(rows, recorder)
+            promotion_snapshot = {
+                "estimator": clone(self.estimator),
+                "param_distributions": dict(self.param_distributions),
+                "param_defaults": (
+                    dict(self.param_defaults) if self.param_defaults else None
+                ),
+                "policy": self.policy,
+                "promotion_margin": self.promotion_margin,
+                "allow_no_baseline": self.allow_no_baseline,
+            }
             tracking.finish_parent(client, parent_id)
         except BaseException as exc:
             tracking.fail_parent(client, parent_id, exc)
             raise
 
-        self.cv_results_ = self._build_cv_results(rows, recorder)
+        self.cv_results_ = cv_results
         self.best_params_ = dict(best_row.config)
         self.best_score_ = best_row.metric
         self.best_index_ = best_pos
@@ -422,16 +454,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
         self._scorer_description = scorer_description
         # Promotion uses the configuration the session was fitted with, so
         # later set_params calls cannot desynchronize the registry.
-        self._promotion_snapshot = {
-            "estimator": clone(self.estimator),
-            "param_distributions": dict(self.param_distributions),
-            "param_defaults": (
-                dict(self.param_defaults) if self.param_defaults else None
-            ),
-            "policy": self.policy,
-            "promotion_margin": self.promotion_margin,
-            "allow_no_baseline": self.allow_no_baseline,
-        }
+        self._promotion_snapshot = promotion_snapshot
         self._test_digests: set[str] = set()
         self._score_calls = 0
         self._last_test_score: float | None = None

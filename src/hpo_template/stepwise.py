@@ -87,9 +87,12 @@ class _StepViewBase(BaseEstimator):
         return X if self.pre is None else self.pre.transform(X)
 
     def _raw(self, X: Any, raw_score: bool = False) -> Any:
-        return self.booster.predict(self._transform(X),
-                                    num_iteration=self.iteration,
-                                    raw_score=raw_score)
+        return self.booster.predict(
+            self._transform(X),
+            num_iteration=self.iteration,
+            raw_score=raw_score,
+            num_threads=self.booster.params.get("num_threads"),
+        )
 
 
 class _StepViewRegressor(RegressorMixin, _StepViewBase):
@@ -123,6 +126,8 @@ class _StepViewClassifier(ClassifierMixin, _StepViewBase):
         return raw
 
     def predict(self, X: Any) -> np.ndarray:
+        if self.classes_ is not None and len(self.classes_) == 1:
+            return np.repeat(self.classes_[0], len(X))
         if self.raw_output:
             # LGBMClassifier.predict also returns raw scores with a
             # callable objective.
@@ -330,6 +335,7 @@ class StepwisePipeline(Pipeline):
         """Replace the final step with an unfitted clone and return it."""
         name, final = self.steps[-1]
         fresh = clone(final)
+        self.steps = list(self.steps)
         self.steps[-1] = (name, fresh)
         return fresh
 

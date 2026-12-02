@@ -12,7 +12,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from hpo_template.stepwise import StepwisePipeline
+from hpo_template.stepwise import StepwisePipeline, _StepViewRegressor
 
 
 def make_reg_data(seed: int = 0, n: int = 240):
@@ -373,3 +373,55 @@ def test_fit_with_length_partial_fit_starts_unfitted():
     ])
     fresh.fit_with_length(X_b, y_b, 1)
     np.testing.assert_allclose(pipe.predict(X_b[:5]), fresh.predict(X_b[:5]))
+
+
+def test_step_view_preserves_booster_thread_limit():
+    calls = {}
+
+    class Booster:
+        params = {"num_threads": 1}
+
+        def predict(self, X, **kwargs):
+            calls.update(kwargs)
+            return np.zeros(len(X))
+
+    view = _StepViewRegressor(None, Booster(), 3)
+    view.predict(np.ones((4, 2)))
+    assert calls["num_threads"] == 1
+    assert calls["num_iteration"] == 3
+
+
+def test_single_class_lightgbm_training_split_predicts_observed_label():
+    X_tr, X_val, _, _ = make_clf_data()
+    y_tr = pd.Series(["no"] * len(X_tr))
+    y_val = pd.Series(["no", "yes"] * (len(X_val) // 2))
+    pipe = clf_pipeline(n_estimators=3)
+    predictions = []
+
+    def scorer(estimator, X, y):
+        predictions.extend(estimator.predict(X))
+        return float(np.mean(estimator.predict(X) == y))
+
+    pipe.fit_steps(
+        X_tr, y_tr, X_val, y_val,
+        scorer=scorer, max_steps=3, on_step=lambda *args: None,
+    )
+    assert predictions
+    assert set(predictions) == {"no"}
+
+
+def test_replacing_final_step_does_not_mutate_shared_steps():
+    X, _, y, _ = make_reg_data()
+    steps = [("model", SGDRegressor(random_state=0))]
+    first = StepwisePipeline(steps)
+    second = StepwisePipeline(steps)
+    original = steps[-1][1]
+
+    first.fit_with_length(X, y, 1)
+    assert steps[-1][1] is original
+    assert second.steps[-1][1] is original
+    assert first.steps[-1][1] is not original
+
+    tuple_steps = StepwisePipeline((("model", SGDRegressor(random_state=0)),))
+    tuple_steps.fit_with_length(X, y, 1)
+    assert isinstance(tuple_steps.steps, list)

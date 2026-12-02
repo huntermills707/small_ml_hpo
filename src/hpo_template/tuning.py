@@ -29,6 +29,7 @@ from optuna.distributions import BaseDistribution
 from optuna.samplers import TPESampler
 from ray import tune
 from ray.tune.search import Searcher
+from ray.tune.search.optuna import OptunaSearch
 
 from hpo_template.seeds import Candidate
 from hpo_template.trainable import run_trial
@@ -199,6 +200,19 @@ class _StartupTPESampler(TPESampler):
                                           param_distribution)
 
 
+class _FailureFilteringOptunaSearch(OptunaSearch):
+    """Keep failed trials' placeholder scores out of TPE observations."""
+
+    def on_trial_complete(
+        self, trial_id: str, result: dict | None = None, error: bool = False
+    ) -> None:
+        if result and result.get("outcome") == OUTCOME_FAILED:
+            result = dict(result)
+            result.pop("score", None)
+            error = True
+        super().on_trial_complete(trial_id, result, error=error)
+
+
 def build_searcher(
     distributions: dict[str, BaseDistribution],
     seeds: list[Candidate],
@@ -211,9 +225,7 @@ def build_searcher(
     are random, and guided search begins after that — in proposal order (see
     _StartupTPESampler for why the stock startup counting is not used).
     """
-    from ray.tune.search.optuna import OptunaSearch
-
-    return OptunaSearch(
+    return _FailureFilteringOptunaSearch(
         space=dict(distributions),
         metric="score",
         mode="max",

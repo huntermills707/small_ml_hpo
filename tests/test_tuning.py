@@ -186,6 +186,27 @@ def test_searcher_startup_threshold_counts_seeds_and_m():
     assert searcher._points_to_evaluate == [c.config for c in seeds]
 
 
+def test_failed_placeholder_scores_do_not_become_optuna_observations():
+    from optuna.trial import TrialState
+
+    searcher = build_searcher(DISTS, [], m=0, seed=1)
+    searcher.suggest("failed")
+    searcher.on_trial_complete(
+        "failed", {"score": 1.0, "outcome": "failed"}
+    )
+    failed = searcher._ot_study.trials[-1]
+    assert failed.state == TrialState.FAIL
+    assert failed.values is None
+
+    searcher.suggest("completed")
+    searcher.on_trial_complete(
+        "completed", {"score": -2.0, "outcome": "completed"}
+    )
+    completed = searcher._ot_study.trials[-1]
+    assert completed.state == TrialState.COMPLETE
+    assert completed.values == [-2.0]
+
+
 def test_warm_run_proposes_seeds_then_random_then_tpe(tmp_path):
     seed_cfgs = [good_config(), good_config(lr=0.08, leaves=12)]
     seeds = [_candidate(seed_cfgs[0], "t1"), _candidate(seed_cfgs[1], "t2")]
@@ -337,3 +358,16 @@ def test_all_nan_stepwise_trial_recorded_failed(tmp_path):
     assert recorder.records
     for rec in recorder.records:
         assert rec.outcome(10) == "failed"
+
+
+def test_all_nan_single_fit_trial_recorded_failed(tmp_path):
+    def nan_scorer(estimator, X, y):
+        return float("nan")
+
+    _, recorder = _tune(
+        tmp_path, "nan_single_fit", n_trials=2, scorer=nan_scorer
+    )
+    assert recorder.records
+    for rec in recorder.records:
+        assert rec.outcome(30) == "failed"
+        assert len(rec.split_scores) == 3

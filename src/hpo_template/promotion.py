@@ -388,10 +388,7 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
     # champion_version param).
     from mlflow.exceptions import MlflowException
 
-    try:
-        candidates = client.search_model_versions(f"name='{model_name}'")
-    except MlflowException:
-        candidates = []
+    candidates = client.search_model_versions(f"name='{model_name}'")
     pending = [
         v for v in candidates
         if v.tags.get("session_id") == search.parent_run_id_
@@ -429,7 +426,10 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
                 raise
         registered = client.create_model_version(
             model_name, model_uri, run_id=search.parent_run_id_,
-            tags={"session_id": search.parent_run_id_},
+            tags={
+                "session_id": search.parent_run_id_,
+                "config": winner_config_json,
+            },
         )
         version = registered.version
     client.set_model_version_tag(model_name, version, "config",

@@ -11,7 +11,7 @@ from optuna.distributions import (
     FloatDistribution,
     IntDistribution,
 )
-from sklearn.base import BaseEstimator, RegressorMixin, clone
+from sklearn.base import BaseEstimator, RegressorMixin, clone, is_classifier
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import get_scorer
 from sklearn.model_selection import PredefinedSplit
@@ -102,6 +102,16 @@ def test_clone_keeps_unfitted_estimator_independent(tmp_path):
     cloned = clone(search)
     assert cloned.estimator is not search.estimator
     assert cloned.param_distributions == search.param_distributions
+
+
+def test_search_forwards_wrapped_estimator_classifier_tags(tmp_path):
+    classifier = make_search(
+        tmp_path,
+        estimator=Pipeline([("model", LGBMClassifier())]),
+        param_distributions={},
+    )
+    assert is_classifier(classifier)
+    assert not is_classifier(make_search(tmp_path))
 
 
 def test_invalid_mode_rejected_with_nothing_recorded(tmp_path):
@@ -493,7 +503,7 @@ def test_all_nan_scores_fail_with_clear_error(tmp_path):
         return float("nan")
 
     search = make_search(tmp_path, scoring=nan_scorer, n_trials=2)
-    with pytest.raises(ValueError, match="usable score"):
+    with pytest.raises(ValueError, match="no trial completed"):
         search.fit(X, y)
 
 
@@ -521,6 +531,44 @@ def test_refit_false_fit_clears_previous_best_estimator(tmp_path):
     assert not hasattr(search, "best_estimator_")
     with pytest.raises(ValueError, match="refit"):
         search.predict(X)
+
+
+def test_failed_second_fit_invalidates_previous_fitted_state(tmp_path):
+    X, y = make_data()
+    search = make_search(tmp_path).fit(X, y)
+    search.set_params(
+        estimator=Pipeline([("model", _FailingRegressor())]),
+        param_distributions={
+            "model__fail": CategoricalDistribution([True]),
+        },
+        n_trials=1,
+    )
+    with pytest.raises(ValueError, match="no trial completed"):
+        search.fit(X, y)
+    for name in ("parent_run_id_", "best_params_", "best_estimator_"):
+        assert not hasattr(search, name)
+    with pytest.raises(Exception):
+        search.predict(X)
+    with pytest.raises(Exception):
+        search.promote(X, y)
+
+
+def test_result_preparation_failure_marks_parent_failed(
+    tmp_path, monkeypatch
+):
+    X, y = make_data()
+    search = make_search(tmp_path, n_trials=1)
+
+    def fail_results(*args, **kwargs):
+        raise RuntimeError("could not build results")
+
+    monkeypatch.setattr(search, "_build_cv_results", fail_results)
+    with pytest.raises(RuntimeError, match="could not build results"):
+        search.fit(X, y)
+    runs = parent_runs(search)
+    assert len(runs) == 1
+    assert runs[0].info.status == "FAILED"
+    assert not hasattr(search, "parent_run_id_")
 
 
 def test_invalid_trial_resources_rejected_before_recording(tmp_path):

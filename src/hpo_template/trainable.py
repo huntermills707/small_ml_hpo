@@ -88,10 +88,11 @@ def _run_single_fit(est: Any, X: Any, y: Any, folds: list, scorer: Any,
             raise
         _report_failure(error_score)
         return
+    mean_score = float(np.mean(split_scores))
     report: dict[str, Any] = {
-        "score": float(np.mean(split_scores)),
+        "score": mean_score,
         "split_scores": split_scores,
-        "outcome": "completed",
+        "outcome": "failed" if np.isnan(mean_score) else "completed",
     }
     if return_train_score:
         report["mean_train_score"] = float(np.mean(split_train))

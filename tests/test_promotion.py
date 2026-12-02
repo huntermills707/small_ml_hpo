@@ -375,3 +375,55 @@ def test_promotion_uses_fitted_estimator_snapshot(tmp_path):
     outcome = s.promote(X, y)
     tags = s._client.get_model_version(MODEL, outcome.champion_version).tags
     assert tags["estimator_identity"] == fitted_identity
+
+
+def test_pending_version_lookup_failure_prevents_new_registration(
+    tmp_path, monkeypatch
+):
+    from mlflow.exceptions import MlflowException
+
+    X, y = make_data()
+    search = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    created = []
+
+    def fail_lookup(*args, **kwargs):
+        raise MlflowException("registry unavailable")
+
+    monkeypatch.setattr(search._client, "search_model_versions", fail_lookup)
+    monkeypatch.setattr(
+        search._client, "create_model_version",
+        lambda *args, **kwargs: created.append(args),
+    )
+    with pytest.raises(MlflowException, match="registry unavailable"):
+        search.promote(X, y)
+    assert not created
+
+
+def test_retry_resumes_pending_version_before_config_tag_write(
+    tmp_path, monkeypatch
+):
+    from mlflow.exceptions import MlflowException
+
+    X, y = make_data()
+    search = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    real_set_tag = search._client.set_model_version_tag
+    failed = False
+
+    def fail_first_config_tag(*args, **kwargs):
+        nonlocal failed
+        if args[2] == "config" and not failed:
+            failed = True
+            raise MlflowException("tag write failed")
+        return real_set_tag(*args, **kwargs)
+
+    monkeypatch.setattr(
+        search._client, "set_model_version_tag", fail_first_config_tag
+    )
+    with pytest.raises(MlflowException, match="tag write failed"):
+        search.promote(X, y)
+
+    outcome = search.promote(X, y)
+    assert str(outcome.champion_version) == "1"
+    versions = search._client.search_model_versions(f"name='{MODEL}'")
+    assert len(versions) == 1
+    assert json.loads(versions[0].tags["config"]) == outcome.config
