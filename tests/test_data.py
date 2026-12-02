@@ -1,204 +1,192 @@
-"""Tests for data.py (tasks 3.1-3.2, specs/data-versioning)."""
+"""Tests for data.py and split.py (task 1.2, specs/data-versioning)."""
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from hpo_template.data import SplitConfig, compute_version, prepare_snapshot
+from hpo_template import tracking
+from hpo_template.data import data_digest, feature_schema, log_dataset_input
+from hpo_template.split import temporal_split
 
 
-def month_frame(n_months: int = 9, extra_cols: dict | None = None) -> pd.DataFrame:
-    """Synthetic snapshot: one row per (month, hour-ish), months 1..n_months."""
+def month_frame(n_months: int = 9) -> pd.DataFrame:
     rows = []
     for m in range(1, n_months + 1):
         for h in range(4):
-            rows.append({"month": m, "hour": h, "temp": float(m) + h / 10.0, "cnt": 100 * m + h})
-    df = pd.DataFrame(rows)
-    for name, values in (extra_cols or {}).items():
-        df[name] = values
-    return df
+            rows.append({"month": m, "hour": h, "temp": float(m) + h / 10.0,
+                         "cnt": 100 * m + h})
+    return pd.DataFrame(rows)
 
 
-ONE_MONTH = SplitConfig(val_window=1, test_window=1)
+def xy(df: pd.DataFrame):
+    return df[["month", "hour", "temp"]], df["cnt"]
 
 
-# --- 3.1 snapshot preparation ---------------------------------------------
+# --- data digest -------------------------------------------------------------
 
-def test_temporal_split_nine_months():
-    prepared = prepare_snapshot(
-        month_frame(9), ONE_MONTH, time_col="month", target_col="cnt"
+def test_same_inputs_same_digest():
+    X, y = xy(month_frame())
+    assert data_digest(X, y) == data_digest(X.copy(), y.copy())
+
+
+def test_single_changed_value_new_digest():
+    X, y = xy(month_frame())
+    changed = X.copy()
+    changed.loc[0, "temp"] += 5.0
+    assert data_digest(X, y) != data_digest(changed, y)
+    changed_y = y.copy()
+    changed_y.iloc[0] += 1
+    assert data_digest(X, y) != data_digest(X, changed_y)
+
+
+def test_reordered_rows_new_digest():
+    X, y = xy(month_frame())
+    shuffled = X.sample(frac=1.0, random_state=7)
+    assert data_digest(X, y) != data_digest(shuffled, y.loc[shuffled.index])
+
+
+def test_change_past_row_ten_thousand_new_digest():
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame({"a": rng.normal(size=20_000), "b": rng.normal(size=20_000)})
+    y = pd.Series(rng.normal(size=20_000), name="y")
+    changed = X.copy()
+    changed.iloc[15_000, 0] += 1.0
+    assert data_digest(X, y) != data_digest(changed, y)
+
+
+def test_column_names_and_dtypes_count():
+    X, y = xy(month_frame())
+    renamed = X.rename(columns={"temp": "temperature"})
+    assert data_digest(X, y) != data_digest(renamed, y)
+    recast = X.astype({"hour": "float64"})
+    assert data_digest(X, y) != data_digest(recast, y)
+
+
+def test_groups_are_part_of_the_digest():
+    X, y = xy(month_frame())
+    groups = np.arange(len(X)) % 3
+    assert data_digest(X, y) != data_digest(X, y, groups)
+    assert data_digest(X, y, groups) != data_digest(X, y, groups[::-1].copy())
+
+
+def test_array_inputs_digest():
+    X = np.arange(12, dtype=float).reshape(6, 2)
+    y = np.arange(6, dtype=float)
+    assert data_digest(X, y) == data_digest(X.copy(), y.copy())
+    assert data_digest(X, y) != data_digest(X[::-1].copy(), y)
+
+
+def test_feature_schema_from_table_only():
+    X, _ = xy(month_frame())
+    schema = feature_schema(X)
+    assert schema == {"month": "int64", "hour": "int64", "temp": "float64"}
+    assert feature_schema(np.zeros((3, 2))) == {}
+
+
+# --- MLflow dataset logging ----------------------------------------------------
+
+@pytest.fixture()
+def client(tmp_path):
+    return tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+
+
+def _run_with_datasets(client):
+    exp_id = tracking.ensure_experiment(client, "data_test")
+    run_id = client.create_run(exp_id).info.run_id
+    X, y = xy(month_frame())
+    train_digest = log_dataset_input(
+        client, run_id, X, y, name="training", context="training"
     )
-    assert set(prepared.train["month"]) == set(range(1, 8))
-    assert set(prepared.val["month"]) == {8}
-    assert set(prepared.test["month"]) == {9}
-
-
-def test_missing_column_error_names_it():
-    with pytest.raises(ValueError, match="month"):
-        prepare_snapshot(month_frame().drop(columns=["month"]), ONE_MONTH,
-                         time_col="month", target_col="cnt")
-    with pytest.raises(ValueError, match="cnt"):
-        prepare_snapshot(month_frame().drop(columns=["cnt"]), ONE_MONTH,
-                         time_col="month", target_col="cnt")
-
-
-def test_empty_split_names_the_set():
-    with pytest.raises(ValueError, match="train"):
-        prepare_snapshot(month_frame(2), ONE_MONTH, time_col="month", target_col="cnt")
-
-
-def test_hook_drops_old_rows_everywhere():
-    def hook(df: pd.DataFrame) -> pd.DataFrame:
-        return df[df["month"] >= 3].copy()
-
-    prepared = prepare_snapshot(
-        month_frame(9), ONE_MONTH, time_col="month", target_col="cnt", hook=hook
+    X_test, y_test = xy(month_frame(2))
+    test_digest = log_dataset_input(
+        client, run_id, X_test, y_test, name="test", context="test"
     )
-    assert set(prepared.train["month"]) == set(range(3, 8))
-    assert prepared.train["month"].min() == 3
-    assert prepared.val["month"].min() == 8
+    return run_id, train_digest, test_digest
 
 
-def test_no_hook_uses_snapshot_unchanged():
+def test_datasets_read_back_from_run(client):
+    run_id, train_digest, test_digest = _run_with_datasets(client)
+    run = client.get_run(run_id)
+    inputs = run.inputs.dataset_inputs
+    assert len(inputs) == 2
+    by_name = {di.dataset.name: di for di in inputs}
+    assert set(by_name) == {"training", "test"}
+    assert by_name["training"].dataset.digest == train_digest[:36]
+    assert by_name["test"].dataset.digest == test_digest[:36]
+    assert {t.key: t.value for t in by_name["training"].tags}["context"] == "training"
+    assert {t.key: t.value for t in by_name["test"].tags}["context"] == "test"
+
+
+def test_dataset_digest_covers_all_rows(client):
+    exp_id = tracking.ensure_experiment(client, "data_test")
+    run_id = client.create_run(exp_id).info.run_id
+    rng = np.random.default_rng(1)
+    X = pd.DataFrame({"a": rng.normal(size=20_000)})
+    y = pd.Series(rng.normal(size=20_000), name="y")
+    first = log_dataset_input(client, run_id, X, y, name="training",
+                              context="training")
+    changed = X.copy()
+    changed.iloc[19_999, 0] += 1.0
+    second = log_dataset_input(client, run_id, changed, y, name="training2",
+                               context="training")
+    assert first != second
+
+
+def test_numpy_dataset_logged(client):
+    exp_id = tracking.ensure_experiment(client, "data_test")
+    run_id = client.create_run(exp_id).info.run_id
+    X = np.arange(12, dtype=float).reshape(6, 2)
+    y = np.arange(6, dtype=float)
+    digest = log_dataset_input(client, run_id, X, y, name="training",
+                               context="training")
+    run = client.get_run(run_id)
+    assert run.inputs.dataset_inputs[0].dataset.digest == digest[:36]
+
+
+# --- temporal split ------------------------------------------------------------
+
+def test_temporal_split_months_one_to_nine():
     df = month_frame(9)
-    prepared = prepare_snapshot(df, ONE_MONTH, time_col="month", target_col="cnt")
-    assert len(prepared.train) + len(prepared.val) + len(prepared.test) == len(df)
+    earlier, recent = temporal_split(df, "month", 1)
+    assert set(recent["month"]) == {9}
+    assert set(earlier["month"]) == set(range(1, 9))
+    earlier2, recent2 = temporal_split(earlier, "month", 1)
+    assert set(recent2["month"]) == {8}
+    assert set(earlier2["month"]) == set(range(1, 8))
 
 
-def test_hook_removing_required_column_fails():
-    def hook(df: pd.DataFrame) -> pd.DataFrame:
-        return df.drop(columns=["month"])
-
-    with pytest.raises(ValueError, match="month"):
-        prepare_snapshot(month_frame(), ONE_MONTH, time_col="month",
-                         target_col="cnt", hook=hook)
-
-
-def test_missing_time_value_rejected_after_hook():
-    def hook(df: pd.DataFrame) -> pd.DataFrame:
-        result = df.copy()
-        result.loc[0, "month"] = np.nan
-        return result
-
-    with pytest.raises(ValueError, match="month"):
-        prepare_snapshot(month_frame(), ONE_MONTH, time_col="month",
-                         target_col="cnt", hook=hook)
-
-
-# --- 3.2 data version ------------------------------------------------------
-
-def test_same_input_same_version():
-    a = prepare_snapshot(month_frame(), ONE_MONTH, time_col="month", target_col="cnt")
-    b = prepare_snapshot(month_frame(), ONE_MONTH, time_col="month", target_col="cnt")
-    assert a.version == b.version
-
-
-def test_shuffled_row_order_same_version():
-    df = month_frame()
-    shuffled = df.sample(frac=1.0, random_state=7).reset_index(drop=True)
-    a = prepare_snapshot(df, ONE_MONTH, time_col="month", target_col="cnt")
-    b = prepare_snapshot(shuffled, ONE_MONTH, time_col="month", target_col="cnt")
-    assert a.version == b.version
-
-
-def test_reordered_columns_same_version():
-    df = month_frame()
-    reordered = df[["hour", "temp", "month", "cnt"]]
-    a = prepare_snapshot(df, ONE_MONTH, time_col="month", target_col="cnt")
-    b = prepare_snapshot(reordered, ONE_MONTH, time_col="month", target_col="cnt")
-    assert a.version == b.version
-
-
-def test_single_changed_value_new_version():
-    df = month_frame()
-    changed = df.copy()
-    changed.loc[changed["month"] == 3, "temp"] = changed.loc[changed["month"] == 3, "temp"] + 5.0
-    a = prepare_snapshot(df, ONE_MONTH, time_col="month", target_col="cnt")
-    b = prepare_snapshot(changed, ONE_MONTH, time_col="month", target_col="cnt")
-    assert a.version != b.version
-
-
-def test_changed_window_new_version():
-    df = month_frame()
-    a = prepare_snapshot(df, ONE_MONTH, time_col="month", target_col="cnt")
-    b = prepare_snapshot(df, SplitConfig(val_window=2, test_window=1),
-                         time_col="month", target_col="cnt")
-    assert a.version != b.version
-    assert set(b.train["month"]) == set(range(1, 7))
-    assert set(b.val["month"]) == {7, 8}
-
-
-def test_restated_row_changes_version():
-    df = month_frame()
-    restated = df.copy()
-    restated.loc[0, "cnt"] = restated.loc[0, "cnt"] + 1
-    a = prepare_snapshot(df, ONE_MONTH, time_col="month", target_col="cnt")
-    b = prepare_snapshot(restated, ONE_MONTH, time_col="month", target_col="cnt")
-    assert a.version != b.version
-
-
-def test_added_column_recorded_not_blocking():
-    df = month_frame()
-    with_extra = df.copy()
-    with_extra["humidity"] = np.linspace(0, 1, len(with_extra))
-    a = prepare_snapshot(df, ONE_MONTH, time_col="month", target_col="cnt")
-    b = prepare_snapshot(with_extra, ONE_MONTH, time_col="month", target_col="cnt")
-    assert a.version != b.version
-    assert "humidity" in b.feature_schema
-    assert "humidity" not in a.feature_schema
-    assert b.feature_schema["hour"] == a.feature_schema["hour"]
-
-
-def test_label_recorded_alongside_version():
-    prepared = prepare_snapshot(
-        month_frame(), ONE_MONTH, time_col="month", target_col="cnt", label="2012-03"
-    )
-    assert prepared.label == "2012-03"
-    assert prepared.version
-
-
-def test_datetime_offsets_supported():
+def test_temporal_split_datetime_offset():
     dates = pd.date_range("2021-01-01", periods=90, freq="D")
-    df = pd.DataFrame({
-        "ts": dates,
-        "x": np.arange(90, dtype=float),
-        "y": np.arange(90, dtype=float) * 2,
-    })
-    split = SplitConfig(val_window=pd.DateOffset(days=10), test_window=pd.DateOffset(days=10))
-    prepared = prepare_snapshot(df, split, time_col="ts", target_col="y")
-    assert len(prepared.test) == 10
-    assert len(prepared.val) == 10
-    assert len(prepared.train) == 70
+    df = pd.DataFrame({"ts": dates, "y": np.arange(90, dtype=float)})
+    earlier, recent = temporal_split(df, "ts", pd.DateOffset(days=10))
+    assert len(recent) == 10
+    assert len(earlier) == 80
 
 
-def test_offset_n_and_normalize_change_the_version():
-    dates = pd.date_range("2021-01-01", periods=400, freq="h")
-    df = pd.DataFrame({
-        "ts": dates,
-        "x": np.arange(400, dtype=float),
-        "y": np.arange(400, dtype=float) * 2,
-    })
-    a = prepare_snapshot(df, SplitConfig(pd.DateOffset(n=1, days=1),
-                                         pd.DateOffset(days=1)),
-                         time_col="ts", target_col="y")
-    b = prepare_snapshot(df, SplitConfig(pd.DateOffset(n=2, days=1),
-                                         pd.DateOffset(days=1)),
-                         time_col="ts", target_col="y")
-    assert a.version != b.version
+def test_empty_side_errors_name_the_side():
+    df = month_frame(3)
+    with pytest.raises(ValueError, match="earlier"):
+        temporal_split(df, "month", 12)
+    with pytest.raises(ValueError, match="recent"):
+        temporal_split(df, "month", 0)
 
 
-def test_version_requires_matching_split_config():
-    df = month_frame()
-    prepared = prepare_snapshot(df, ONE_MONTH, time_col="month", target_col="cnt")
-    direct = compute_version(prepared.train, prepared.val, prepared.test,
-                             ONE_MONTH, "month")
-    assert direct == prepared.version
+def test_bad_time_column_rejected():
+    df = month_frame(3)
+    with pytest.raises(ValueError, match="month"):
+        temporal_split(df.drop(columns=["month"]), "month", 1)
+    bad = df.copy()
+    bad.loc[0, "month"] = np.nan
+    with pytest.raises(ValueError, match="missing values"):
+        temporal_split(bad, "month", 1)
+    text = df.assign(month=df["month"].astype(str))
+    with pytest.raises(ValueError, match="numeric or datetime"):
+        temporal_split(text, "month", 1)
+    with pytest.raises(ValueError, match="window"):
+        temporal_split(df, "month", 1.5)
 
 
-def test_signed_zero_rows_are_order_independent():
-    train = pd.DataFrame({"month": [1, 1], "x": [-0.0, 0.0], "cnt": [1, 1]})
-    val = pd.DataFrame({"month": [2], "x": [1.0], "cnt": [2]})
-    test = pd.DataFrame({"month": [3], "x": [2.0], "cnt": [3]})
-    first = compute_version(train, val, test, ONE_MONTH, "month")
-    second = compute_version(train.iloc[::-1], val, test, ONE_MONTH, "month")
-    assert first == second
+def test_column_order_changes_digest():
+    X, y = xy(month_frame())
+    swapped = X[list(reversed(X.columns))]
+    assert data_digest(X, y) != data_digest(swapped, y)

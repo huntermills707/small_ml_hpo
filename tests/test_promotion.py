@@ -1,135 +1,293 @@
-"""Tests for promotion.py (tasks 7.1-7.2, specs/model-promotion)."""
+"""Tests for promotion.py (task 5.2, specs/model-promotion)."""
 
-import dataclasses
 import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
 import pytest
+from lightgbm import LGBMClassifier, LGBMRegressor
+from optuna.distributions import FloatDistribution, IntDistribution
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 from hpo_template import promotion, tracking
-from hpo_template.config import SessionSettings
-from hpo_template.seeds import TrialRow
-from hpo_template.space import Param, Space
+from hpo_template.stepwise import StepwisePipeline
+from tests.test_search import (
+    DISTS,
+    make_clf_data,
+    make_data,
+    make_estimator,
+    make_search,
+    parent_runs,
+)
 
-GOOD = {"learning_rate": 0.05, "num_leaves": 8, "reg_alpha": 1e-3}
-BAD = {"learning_rate": 0.05, "num_leaves": 8, "reg_alpha": 10.0}
-
-SPACE = Space([
-    Param("learning_rate", "logfloat", low=0.01, high=0.3),
-    Param("num_leaves", "int", low=8, high=64),
-    Param("reg_alpha", "logfloat", low=1e-8, high=10.0, default=1e-3),
-])
-
-MODEL = "hpo_champion"
+MODEL = "test_champion"
 
 
-def row(config, metric, length=25, outcome="completed", trial="trial-0000"):
-    return TrialRow(trial_id=trial, config=dict(config), metric=metric,
-                    training_length=length, outcome=outcome, data_version="v1")
+def search_kw(tmp_path, **kw):
+    kw.setdefault("model_name", MODEL)
+    return kw
 
 
-@pytest.fixture()
-def env(tmp_path, tiny_user_config, tiny_prepared):
-    tracking_uri = f"sqlite:///{tmp_path}/mlflow.db"
-    client = tracking.make_client(tracking_uri)
-    exp_id = client.create_experiment(
-        "hpo", artifact_location=f"file://{tmp_path}/artifacts"
+def test_beats_margin_maximize():
+    # Spec numbers: negated RMSE, margin 0.5.
+    assert promotion.beats(-41.0, -42.0, 0.5)
+    assert not promotion.beats(-41.8, -42.0, 0.5)
+    assert promotion.beats(0.9, 0.8, 0.05)
+    assert not promotion.beats(0.83, 0.8, 0.05)
+
+
+def test_estimator_identity_structure():
+    est = make_estimator()
+    identity = json.loads(promotion.estimator_identity(est))
+    assert identity[0][0] == "scale"
+    assert identity[1] == ["model", "lightgbm.sklearn:LGBMRegressor"]
+    # fixed constructor arguments are excluded
+    other = make_estimator(n_estimators=999)
+    assert promotion.estimator_identity(other) == promotion.estimator_identity(est)
+
+
+def test_same_named_class_from_another_module_is_a_different_identity():
+    class LGBMRegressor:  # same name, different module
+        pass
+
+    mine = Pipeline([("model", LGBMRegressor())])
+    theirs = Pipeline([("model", __import__("lightgbm").LGBMRegressor())])
+    assert promotion.estimator_identity(mine) != \
+        promotion.estimator_identity(theirs)
+
+
+def test_fit_without_promote_leaves_registry_unchanged(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    assert s._client.search_model_versions(f"name='{MODEL}'") == []
+
+
+def test_promote_without_model_name_fails(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path).fit(X, y)  # no model_name
+    with pytest.raises(ValueError, match="model name"):
+        s.promote(X, y)
+
+
+def test_first_promotion(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    outcome = s.promote(X, y)
+    assert outcome.decision == promotion.DECISION_FIRST
+    assert outcome.champion_version == 1
+    assert outcome.challenger_test is not None
+    assert outcome.champion_test is None
+
+    client = s._client
+    alias = client.get_model_version_by_alias(MODEL, "champion")
+    assert alias.version == 1
+    tags = client.get_model_version(MODEL, 1).tags
+    config = json.loads(tags["config"])
+    # the registered config is the actual resolved config, including the seed
+    seed = int(client.get_run(s.parent_run_id_).data.params["refit_random_state"])
+    assert config["model__random_state"] == seed
+    assert tags["estimator_identity"] == promotion.estimator_identity(s.estimator)
+    assert tags["data_version"] == s.data_version_
+    assert tags["test_data_version"]
+    assert tags["session_id"] == s.parent_run_id_
+    assert tags["decision"] == promotion.DECISION_FIRST
+    assert client.get_run(s.parent_run_id_).data.params["champion_version"] == "1"
+
+
+def test_challenger_promoted_then_config_read_back(tmp_path):
+    X, y = make_data()
+    # A deterministically weak first session: the searched learning rate is
+    # so small that 15 rounds barely move from the mean. The champion's
+    # config stays runnable later (out-of-bounds values are allowed).
+    weak = make_search(
+        tmp_path, **search_kw(tmp_path),
+        param_distributions={
+            "model__learning_rate": FloatDistribution(1e-6, 1e-5, log=True),
+            "model__num_leaves": IntDistribution(2, 4),
+            "model__reg_alpha": DISTS["model__reg_alpha"],
+        },
+    ).fit(X, y)
+    weak.promote(X, y)
+
+    strong = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    outcome = strong.promote(X, y)
+    assert outcome.decision == promotion.DECISION_CHALLENGER
+    assert outcome.champion_version == 2
+    assert outcome.challenger_test > outcome.champion_test
+
+    champion = promotion.get_champion(strong._client, MODEL)
+    assert champion.config == outcome.config
+
+
+def test_champion_retained_within_margin_still_gains_version(tmp_path):
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+    s2 = make_search(tmp_path, **search_kw(tmp_path),
+                     promotion_margin=1e9).fit(X, y)
+    outcome = s2.promote(X, y)
+    assert outcome.decision == promotion.DECISION_RETAINED
+    assert outcome.champion_version == 2
+    alias = s2._client.get_model_version_by_alias(MODEL, "champion")
+    assert alias.version == 2  # new version, refit on the current data
+    tags = s2._client.get_model_version(MODEL, 2).tags
+    assert tags["decision"] == promotion.DECISION_RETAINED
+    # the retained config is the champion's, not the challenger's
+    assert json.loads(tags["config"])["model__random_state"] is not None
+
+
+def test_second_promote_fails_without_changing_registry(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s.promote(X, y)
+    with pytest.raises(ValueError, match="already promoted"):
+        s.promote(X, y)
+    versions = s._client.search_model_versions(f"name='{MODEL}'")
+    assert len(versions) == 1
+
+
+def test_different_estimator_not_runnable_unless_allowed(tmp_path):
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+
+    rf = Pipeline([("model", RandomForestRegressor(n_estimators=5,
+                                                   random_state=0))])
+    s2 = make_search(
+        tmp_path, **search_kw(tmp_path),
+        estimator=rf,
+        param_distributions={"model__max_depth": IntDistribution(2, 8)},
+        n_trials=2,
     )
-    return {
-        "client": client,
-        "uri": tracking_uri,
-        "exp_id": exp_id,
-        "user_cfg": tiny_user_config,
-        "data": tiny_prepared,
-        "space": SPACE,
-    }
+    with pytest.raises(ValueError, match="estimator changed"):
+        s2.fit(X, y)
+    failed = [r for r in parent_runs(s2) if r.info.status == "FAILED"]
+    assert len(failed) == 1
+
+    s3 = make_search(
+        tmp_path, **search_kw(tmp_path), allow_no_baseline=True,
+        estimator=rf,
+        param_distributions={"model__max_depth": IntDistribution(2, 8)},
+        n_trials=2,
+    ).fit(X, y)
+    outcome = s3.promote(X, y)
+    assert outcome.decision == promotion.DECISION_NO_BASELINE
+    assert outcome.champion_version == 2
 
 
-def _run(env, rows, settings, user_cfg=None, space=None, model=MODEL):
-    """Run promotion on a fresh parent run; returns (outcome, parent_run_id)."""
-    parent = env["client"].create_run(env["exp_id"])
-    outcome = promotion.run(
-        env["client"],
-        parent_run_id=parent.info.run_id,
-        model_name=model,
-        rows=rows,
-        data=env["data"],
-        user_cfg=user_cfg or env["user_cfg"],
-        space=space or env["space"],
-        settings=settings,
+def test_greedy_champion_with_space_removed_param_compared_verbatim(tmp_path):
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+    champion_config = promotion.get_champion(s1._client, MODEL).config
+    assert "model__reg_alpha" in champion_config
+
+    # The current space no longer has reg_alpha, but the estimator still
+    # accepts it: greedy runnability is verbatim through set_params.
+    narrow = {k: v for k, v in DISTS.items() if k != "model__reg_alpha"}
+    s2 = make_search(
+        tmp_path, **search_kw(tmp_path), mode="greedy",
+        parents=[s1.parent_run_id_], param_distributions=narrow, n_seeds=1,
+    ).fit(X, y)
+    outcome = s2.promote(X, y)
+    assert outcome.decision in (promotion.DECISION_CHALLENGER,
+                                promotion.DECISION_RETAINED)
+    assert outcome.champion_test is not None
+
+
+def test_none_and_searched_random_states_align_on_common_seed(tmp_path):
+    X, y = make_data()
+    # Champion from a session whose estimator had random_state=None.
+    s1 = make_search(
+        tmp_path, **search_kw(tmp_path),
+        estimator=make_estimator(random_state=None), random_state=3,
+    ).fit(X, y)
+    s1.promote(X, y)
+    seed1 = int(s1._client.get_run(s1.parent_run_id_)
+                .data.params["refit_random_state"])
+    champ_config = promotion.get_champion(s1._client, MODEL).config
+    assert champ_config["model__random_state"] == seed1
+
+    # Challenger from a session that searches random_state.
+    dists = dict(DISTS)
+    dists["model__random_state"] = IntDistribution(0, 100)
+    s2 = make_search(tmp_path, **search_kw(tmp_path),
+                     param_distributions=dists, random_state=9).fit(X, y)
+    outcome = s2.promote(X, y)
+    seed2 = int(s2._client.get_run(s2.parent_run_id_)
+                .data.params["refit_random_state"])
+    # Both refits realized the session's common seed, whatever the configs had.
+    assert s2._refit_config["model__random_state"] == seed2
+    tags = s2._client.get_model_version(MODEL, outcome.champion_version).tags
+    registered = json.loads(tags["config"])
+    assert registered["model__random_state"] == seed2
+
+
+def test_failed_promote_keeps_parent_finished_and_usable(tmp_path):
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+    # Champion becomes unrunnable between fit and promote.
+    rf = Pipeline([("model", RandomForestRegressor(n_estimators=5,
+                                                   random_state=0))])
+    s2 = make_search(
+        tmp_path, **search_kw(tmp_path),
+        estimator=rf,
+        param_distributions={"model__max_depth": IntDistribution(2, 8)},
+        n_trials=2, allow_no_baseline=False,
     )
-    return outcome, parent.info.run_id
+    # Bypass the fit-time check by fitting without a model name, then
+    # promoting as if it had one.
+    s2.model_name = None
+    s2.fit(X, y)
+    s2.model_name = MODEL
+    with pytest.raises(ValueError, match="not runnable"):
+        s2.promote(X, y)
+    run = s2._client.get_run(s2.parent_run_id_)
+    assert run.info.status == "FINISHED"
+    assert tracking.PROMOTION_ERROR_TAG in run.data.tags
+    loaded = tracking.load_parent_session(s2._client, s2.parent_run_id_)
+    assert loaded.rows
 
 
-def _settings(mode="fresh", allow_no_baseline=False):
-    from hpo_template.config import SessionSettings
-
-    return SessionSettings(mode=mode, m=1, budget=2, allow_no_baseline=allow_no_baseline)
-
-
-# --- 7.1 challenger selection, runnable check, training length --------------
-
-def test_pick_challenger_best_completed():
-    rows = [row(GOOD, 1.0), row(BAD, 0.5, outcome="pruned", trial="t1"),
-            row(GOOD, 2.0, trial="t2")]
-    assert promotion.pick_challenger(rows, "minimize").metric == 1.0
-    assert promotion.pick_challenger(rows, "maximize").metric == 2.0
+def test_promote_refits_champion_on_the_fit_data(tmp_path):
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+    s2 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    # promote takes only the test data; the champion is refit on the data
+    # retained by fit.
+    outcome = s2.promote(X, y)
+    assert outcome.champion_test is not None
 
 
-def test_no_completed_trials_fails():
-    rows = [row(GOOD, 1.0, outcome="pruned"), row(GOOD, 2.0, outcome="failed", trial="t1")]
-    with pytest.raises(ValueError, match="no trial completed"):
-        promotion.pick_challenger(rows, "minimize")
+def test_registered_classifier_predicts_string_labels(tmp_path):
+    import mlflow
 
-
-def test_champion_runnable_checks():
-    ok, filled, offending = promotion.check_champion_runnable(GOOD, SPACE, "defaults")
-    assert ok and offending is None
-
-    # value outside current bounds is still runnable
-    narrow = Space([
-        Param("learning_rate", "logfloat", low=0.01, high=0.1),
-        Param("num_leaves", "int", low=8, high=64),
-        Param("reg_alpha", "logfloat", low=1e-8, high=1.0, default=1e-3),
+    X, y = make_clf_data()
+    clf = StepwisePipeline([
+        ("scale", StandardScaler()),
+        ("model", LGBMClassifier(n_estimators=15, n_jobs=1,
+                                 min_child_samples=1, verbosity=-1)),
     ])
-    ok, _, offending = promotion.check_champion_runnable(
-        {"learning_rate": 0.2, "num_leaves": 8, "reg_alpha": 1e-3}, narrow, "defaults"
-    )
-    assert ok
-
-    # removed hyperparameter is not runnable
-    ok, _, offending = promotion.check_champion_runnable(
-        {**GOOD, "min_child_samples": 5}, SPACE, "defaults"
-    )
-    assert not ok and offending == "min_child_samples"
-
-    # added hyperparameter filled from a declared default is runnable
-    wider = Space([*SPACE, Param("bagging_fraction", "float", low=0.5, high=1.0, default=1.0)])
-    ok, filled, _ = promotion.check_champion_runnable(GOOD, wider, "defaults")
-    assert ok and filled["bagging_fraction"] == 1.0
-
-    # added hyperparameter without a default is not runnable
-    wider_nodefault = Space([*SPACE, Param("bagging_fraction", "float", low=0.5, high=1.0)])
-    ok, _, offending = promotion.check_champion_runnable(GOOD, wider_nodefault, "defaults")
-    assert not ok and offending == "bagging_fraction"
+    s = make_search(tmp_path, **search_kw(tmp_path), estimator=clf,
+                    scoring="neg_log_loss").fit(X, y)
+    s.promote(X, y)
+    mlflow.set_tracking_uri(s._tracking_uri)
+    loaded = mlflow.sklearn.load_model(f"models:/{MODEL}@champion")
+    predictions = loaded.predict(X)
+    assert set(predictions) <= {"no", "yes"}
 
 
-def test_champion_runnable_respects_policy():
-    wider = Space([*SPACE, Param("bagging_fraction", "float", low=0.5, high=1.0, default=1.0)])
-    # defaults policy: declared defaults are filled in
-    ok, filled, _ = promotion.check_champion_runnable(GOOD, wider, "defaults")
-    assert ok and filled["bagging_fraction"] == 1.0
-    # fresh policy: added hyperparameters are NOT filled; champion is unrunnable
-    ok, _, offending = promotion.check_champion_runnable(GOOD, wider, "fresh")
-    assert not ok and offending == "bagging_fraction"
-
-
-def test_champion_without_config_tag_fails_loudly(env):
-    _run(env, [row(GOOD, 1.0)], _settings())  # version 1, properly tagged
-    client = env["client"]
-    # A version without the config tag, manually aliased as champion.
+def test_champion_without_config_tag_fails_loudly(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s.promote(X, y)
+    client = s._client
     source = client.get_model_version(MODEL, 1).source
     untagged = client.create_model_version(MODEL, source=source)
     client.set_registered_model_alias(MODEL, "champion", untagged.version)
@@ -137,177 +295,7 @@ def test_champion_without_config_tag_fails_loudly(env):
         promotion.get_champion(client, MODEL)
 
 
-def test_determine_training_length_reuses_completed_trial(env):
-    rows = [row(GOOD, metric=1.0, length=7)]
-    length = promotion.determine_training_length(
-        GOOD, env["data"], rows,
-        fixed_params=env["user_cfg"].fixed_params, metric_name="rmse",
-        num_boost_round=30, early_stopping_rounds=8, seed=0,
-    )
-    assert length == 7  # no validation fit needed
-
-
-def test_determine_training_length_prefers_best_iteration(env):
-    # design D8: reuse the trial's best iteration, not the round count
-    rows = [row(GOOD, metric=1.0, length=30)]
-    rows[0].best_iteration = 7
-    length = promotion.determine_training_length(
-        GOOD, env["data"], rows,
-        fixed_params=env["user_cfg"].fixed_params, metric_name="rmse",
-        num_boost_round=30, early_stopping_rounds=8, seed=0,
-    )
-    assert length == 7
-
-
-def test_determine_training_length_validation_fit(env):
-    length = promotion.determine_training_length(
-        GOOD, env["data"], rows=[],
-        fixed_params=env["user_cfg"].fixed_params, metric_name="rmse",
-        num_boost_round=30, early_stopping_rounds=8, seed=0,
-    )
-    assert 1 <= length <= 30
-
-
-def test_beats_margin_and_direction():
-    assert promotion.beats(41.0, 42.0, 0.5, "minimize")
-    assert not promotion.beats(41.8, 42.0, 0.5, "minimize")
-    assert promotion.beats(0.9, 0.8, 0.05, "maximize")
-    assert not promotion.beats(0.83, 0.8, 0.05, "maximize")
-
-
-# --- 7.2 registry handling ---------------------------------------------------
-
-def _versions(client, model=MODEL):
-    return [v.version for v in client.search_model_versions(f"name='{model}'")]
-
-
-def test_first_promotion(env):
-    outcome, parent_run_id = _run(env, [row(GOOD, 1.0)], _settings())
-    assert outcome.decision == promotion.DECISION_FIRST
-    assert outcome.champion_version == 1
-    assert outcome.challenger_test is not None and outcome.challenger_test > 0
-    assert outcome.champion_test is None  # no comparison on first promotion
-
-    client = env["client"]
-    alias = client.get_model_version_by_alias(MODEL, "champion")
-    assert alias.version == 1
-    tags = client.get_model_version(MODEL, 1).tags
-    assert json.loads(tags["config"]) == GOOD
-    assert tags["data_version"] == env["data"].version
-    assert tags["session_id"] == parent_run_id
-    assert tags["decision"] == promotion.DECISION_FIRST
-    assert tags["challenger_test_score"] != "None"
-    assert client.get_run(parent_run_id).data.params["champion_version"] == "1"
-
-
-def test_challenger_promoted_then_config_read_back(env):
-    # Champion starts as the clearly-bad config.
-    _run(env, [row(BAD, 5.0)], _settings())  # first promotion, version 1
-    champ = promotion.get_champion(env["client"], MODEL)
-    assert champ.config == BAD
-
-    outcome, _ = _run(env, [row(GOOD, 1.0, trial="t1")], _settings())
-    assert outcome.decision == promotion.DECISION_CHALLENGER
-    assert outcome.champion_version == 2
-    assert outcome.challenger_test < outcome.champion_test
-
-    alias = env["client"].get_model_version_by_alias(MODEL, "champion")
-    assert alias.version == 2
-    tags = env["client"].get_model_version(MODEL, 2).tags
-    assert json.loads(tags["config"]) == GOOD
-    assert tags["champion_test_score"] != "None"
-    assert tags["challenger_test_score"] != "None"
-
-
-def test_champion_retained_still_gains_a_version(env):
-    _run(env, [row(GOOD, 1.0)], _settings())
-    big_margin = dataclasses.replace(env["user_cfg"], promotion_margin=1e9)
-    outcome, _ = _run(env, [row(BAD, 2.0, trial="t1")], _settings(), user_cfg=big_margin)
-    assert outcome.decision == promotion.DECISION_RETAINED
-    assert outcome.champion_version == 2
-    assert sorted(_versions(env["client"])) == [1, 2]
-    alias = env["client"].get_model_version_by_alias(MODEL, "champion")
-    assert alias.version == 2  # new version, trained on the current snapshot
-    tags = env["client"].get_model_version(MODEL, 2).tags
-    assert json.loads(tags["config"]) == GOOD
-    assert tags["decision"] == promotion.DECISION_RETAINED
-
-
-def test_champion_removed_hyperparameter_fails_and_registry_unchanged(env):
-    _run(env, [row(GOOD, 1.0)], _settings())
-    reduced = Space([p for p in SPACE if p.name != "reg_alpha"])
-    with pytest.raises(ValueError, match="reg_alpha"):
-        _run(env, [row(GOOD, 0.5, trial="t1")], _settings(), space=reduced)
-    assert _versions(env["client"]) == [1]  # unchanged
-
-
-def test_promoted_without_baseline_when_allowed(env):
-    _run(env, [row(GOOD, 1.0)], _settings())
-    reduced = Space([p for p in SPACE if p.name != "reg_alpha"])
-    outcome, _ = _run(env, [row(GOOD, 0.5, trial="t1")],
-                      _settings(allow_no_baseline=True), space=reduced)
-    assert outcome.decision == promotion.DECISION_NO_BASELINE
-    assert outcome.challenger_test is not None  # refit model is scored
-    assert outcome.champion_test is None
-    assert outcome.champion_version == 2
-    alias = env["client"].get_model_version_by_alias(MODEL, "champion")
-    assert alias.version == 2
-
-
-def test_margin_boundary_retains_champion(env):
-    _run(env, [row(BAD, 1.0)], _settings())
-    # Challenger genuinely better on test, but force an enormous margin.
-    big_margin = dataclasses.replace(env["user_cfg"], promotion_margin=1e9)
-    outcome, _ = _run(env, [row(GOOD, 0.1, trial="t1")], _settings(), user_cfg=big_margin)
-    assert outcome.decision == promotion.DECISION_RETAINED
-
-
-# --- coderabbit-review regressions ------------------------------------------
-
-def test_lightgbm_metric_aliases_scorable():
-    assert promotion.score_metric("l1", [1.0, 2.0], [1.5, 2.5]) == \
-        promotion.score_metric("mae", [1.0, 2.0], [1.5, 2.5])
-    assert promotion.score_metric("l2", [1.0, 2.0], [1.5, 2.5]) == \
-        promotion.score_metric("mse", [1.0, 2.0], [1.5, 2.5])
-    promotion.assert_scorable("l1")
-    with pytest.raises(ValueError, match="unsupported_metric"):
-        promotion.assert_scorable("unsupported_metric")
-
-
-def test_unscorable_metric_rejected_before_session(tmp_path, tiny_user_config):
-    from hpo_template import session
-    from hpo_template.config import MetricConfig
-
-    bad_cfg = dataclasses.replace(
-        tiny_user_config, metric=MetricConfig(name="auc", direction="maximize")
-    )
-    with pytest.raises(ValueError, match="auc"):
-        session.run(
-            SessionSettings(mode="fresh", m=1, budget=2),
-            bad_cfg, tracking_uri=f"sqlite:///{tmp_path}/m.db",
-        )
-
-
-@pytest.mark.parametrize("alias", sorted(promotion.ITER_COUNT_ALIASES))
-def test_iteration_aliases_do_not_override_refit_length(env, alias):
-    fixed = {**env["user_cfg"].fixed_params, alias: 100}
-    booster = promotion.refit(
-        GOOD, env["data"], fixed_params=fixed,
-        metric_name="rmse", length=5, seed=0,
-    )
-    assert booster.num_trees() == 5
-
-
-def test_iteration_aliases_do_not_override_validation_fit_length(env):
-    fixed = {**env["user_cfg"].fixed_params, "num_rounds": 100}
-    length = promotion.determine_training_length(
-        GOOD, env["data"], rows=[], fixed_params=fixed, metric_name="rmse",
-        num_boost_round=7, early_stopping_rounds=1000, seed=0,
-    )
-    assert length == 7
-
-
-def test_get_champion_propagates_unexpected_errors(env):
+def test_get_champion_propagates_unexpected_errors():
     class FlakyClient:
         def get_model_version_by_alias(self, *a, **k):
             raise RuntimeError("registry unavailable")
@@ -316,48 +304,11 @@ def test_get_champion_propagates_unexpected_errors(env):
         promotion.get_champion(FlakyClient(), MODEL)
 
 
-def test_alias_moves_only_after_tags_written(env):
-    _run(env, [row(GOOD, 1.0)], _settings())  # version 1 champion
-    client = env["client"]
-    original = client.get_model_version_by_alias(MODEL, "champion").version
+def test_overlapping_promotions_are_serialized(tmp_path):
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s2 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
 
-    real_set_tag = client.set_model_version_tag
-
-    def failing_set_tag(name, version, key, value):
-        if key == "config":
-            raise RuntimeError("tag store failed")
-        return real_set_tag(name, version, key, value)
-
-    client.set_model_version_tag = failing_set_tag
-    try:
-        with pytest.raises(RuntimeError, match="tag store failed"):
-            _run(env, [row(BAD, 2.0, trial="t1")], _settings())
-    finally:
-        client.set_model_version_tag = real_set_tag
-    # the champion alias must still point at the previous version
-    assert client.get_model_version_by_alias(MODEL, "champion").version == original
-
-
-def test_parent_logging_failure_leaves_champion_alias_unchanged(env, monkeypatch):
-    _run(env, [row(GOOD, 1.0)], _settings())
-    client = env["client"]
-    original = client.get_model_version_by_alias(MODEL, "champion").version
-    real_log_param = client.log_param
-
-    def failing_log_param(run_id, key, value):
-        if key == "promotion_decision":
-            raise RuntimeError("parent log failed")
-        return real_log_param(run_id, key, value)
-
-    monkeypatch.setattr(client, "log_param", failing_log_param)
-    with pytest.raises(RuntimeError, match="parent log failed"):
-        _run(env, [row(BAD, 2.0, trial="t1")], _settings())
-    assert client.get_model_version_by_alias(MODEL, "champion").version == original
-
-
-def test_overlapping_promotions_are_serialized(env, monkeypatch):
-    client = env["client"]
-    parents = [client.create_run(env["exp_id"]).info.run_id for _ in range(2)]
     real_get_champion = promotion.get_champion
     guard = threading.Lock()
     active = 0
@@ -375,30 +326,104 @@ def test_overlapping_promotions_are_serialized(env, monkeypatch):
             with guard:
                 active -= 1
 
-    monkeypatch.setattr(promotion, "get_champion", slow_get_champion)
+    original = promotion.get_champion
+    promotion.get_champion = slow_get_champion
     barrier = threading.Barrier(2)
 
-    def promote(parent_run_id, config, trial_id):
+    def promote(s):
         barrier.wait()
-        return promotion.run(
-            client,
-            parent_run_id=parent_run_id,
-            model_name=MODEL,
-            rows=[row(config, 1.0, trial=trial_id)],
-            data=env["data"],
-            user_cfg=env["user_cfg"],
-            space=env["space"],
-            settings=_settings(),
-        )
+        return s.promote(X, y)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(promote, parents[0], GOOD, "t1")
-        second = pool.submit(promote, parents[1], BAD, "t2")
-        outcomes = [first.result(), second.result()]
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(promote, [s1, s2]))
+    finally:
+        promotion.get_champion = original
 
     assert max_active == 1
     assert sum(o.decision == promotion.DECISION_FIRST for o in outcomes) == 1
-    assert all(o.decision != promotion.DECISION_NO_BASELINE for o in outcomes)
-    alias = client.get_model_version_by_alias(MODEL, "champion")
-    assert alias.version == max(o.champion_version for o in outcomes)
-    assert json.loads(alias.tags["config"]) == GOOD
+    versions = s1._client.search_model_versions(f"name='{MODEL}'")
+    assert len(versions) == 2
+
+
+def test_promote_rejects_mutated_fit_data(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    y.iloc[0] = y.iloc[0] + 1000.0  # in-place mutation of the retained target
+    with pytest.raises(ValueError, match="modified after fitting"):
+        s.promote(X, y)
+    assert s._client.search_model_versions(f"name='{MODEL}'") == []
+
+
+def test_nan_challenger_score_blocks_promotion(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s.scorer_ = lambda est, X_, y_: float("nan")
+    with pytest.raises(ValueError, match="NaN"):
+        s.promote(X, y)
+    assert s._client.search_model_versions(f"name='{MODEL}'") == []
+
+
+def test_promotion_uses_fitted_estimator_snapshot(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    fitted_identity = promotion.estimator_identity(s.estimator)
+    # Changing the constructor parameter after fit must not desynchronize
+    # the registry from the fitted session.
+    s.set_params(estimator=Pipeline([("model", RandomForestRegressor(
+        n_estimators=2, random_state=0))]))
+    outcome = s.promote(X, y)
+    tags = s._client.get_model_version(MODEL, outcome.champion_version).tags
+    assert tags["estimator_identity"] == fitted_identity
+
+
+def test_pending_version_lookup_failure_prevents_new_registration(
+    tmp_path, monkeypatch
+):
+    from mlflow.exceptions import MlflowException
+
+    X, y = make_data()
+    search = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    created = []
+
+    def fail_lookup(*args, **kwargs):
+        raise MlflowException("registry unavailable")
+
+    monkeypatch.setattr(search._client, "search_model_versions", fail_lookup)
+    monkeypatch.setattr(
+        search._client, "create_model_version",
+        lambda *args, **kwargs: created.append(args),
+    )
+    with pytest.raises(MlflowException, match="registry unavailable"):
+        search.promote(X, y)
+    assert not created
+
+
+def test_retry_resumes_pending_version_before_config_tag_write(
+    tmp_path, monkeypatch
+):
+    from mlflow.exceptions import MlflowException
+
+    X, y = make_data()
+    search = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    real_set_tag = search._client.set_model_version_tag
+    failed = False
+
+    def fail_first_config_tag(*args, **kwargs):
+        nonlocal failed
+        if args[2] == "config" and not failed:
+            failed = True
+            raise MlflowException("tag write failed")
+        return real_set_tag(*args, **kwargs)
+
+    monkeypatch.setattr(
+        search._client, "set_model_version_tag", fail_first_config_tag
+    )
+    with pytest.raises(MlflowException, match="tag write failed"):
+        search.promote(X, y)
+
+    outcome = search.promote(X, y)
+    assert str(outcome.champion_version) == "1"
+    versions = search._client.search_model_versions(f"name='{MODEL}'")
+    assert len(versions) == 1
+    assert json.loads(versions[0].tags["config"]) == outcome.config

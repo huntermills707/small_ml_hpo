@@ -1,4 +1,4 @@
-"""Tests for the Bike Sharing demo (tasks 9.1-9.2, specs/demo-snapshots).
+"""Tests for the Bike Sharing demo (task 6.2, specs/demo-snapshots).
 
 Tests that need the real dataset use the demo's local cache when present
 (``demo/data/hour.csv``, gitignored) and otherwise download it once; on a
@@ -12,7 +12,7 @@ import pandas as pd
 import pytest
 
 from demo import bike_snapshots as bikes
-from demo import demo_config
+from demo import demo_config, run_demo
 
 
 @pytest.fixture(scope="module")
@@ -97,6 +97,18 @@ def test_sliding_window_keeps_most_recent_months(data_home):
     assert len(kept) < len(snap)
 
 
+def test_sliding_window_applied_before_split(data_home):
+    data = demo_config.load_session_data(9, data_home,
+                                         sliding_window_months=6)
+    # only months 4-9 reach the split: month 9 is test, month 8 validation
+    fold = data.cv.test_fold
+    snap = bikes.load_snapshot(9, data_home)
+    windowed = snap[snap["month_index"] >= 4]
+    assert len(data.X_test) == int((windowed["month_index"] == 9).sum())
+    assert int((fold == 0).sum()) == int((windowed["month_index"] == 8).sum())
+    assert data.cv.get_n_splits() == 1
+
+
 def test_second_load_works_with_no_network(data_home, monkeypatch):
     first = bikes.load_snapshot(24, data_home)
 
@@ -111,25 +123,56 @@ def test_second_load_works_with_no_network(data_home, monkeypatch):
 def test_demo_split_of_snapshot_six(data_home):
     """Spec scenario: month 6 is the test set, month 5 the validation set,
     months 1-4 the training set."""
-    from hpo_template.data import prepare_snapshot
-
-    cfg = demo_config.build_user_config(6, data_home)
-    prepared = prepare_snapshot(cfg.loader(), cfg.split, cfg.time_col,
-                                cfg.target_col)
-    assert set(prepared.test["month_index"]) == {6}
-    assert set(prepared.val["month_index"]) == {5}
-    assert set(prepared.train["month_index"]) == {1, 2, 3, 4}
+    snap = bikes.load_snapshot(6, data_home)
+    data = demo_config.load_session_data(6, data_home)
+    assert len(data.X_test) == int((snap["month_index"] == 6).sum())
+    fold = data.cv.test_fold
+    assert int((fold == 0).sum()) == int((snap["month_index"] == 5).sum())
+    assert int((fold == -1).sum()) == int((snap["month_index"] <= 4).sum())
 
 
-def test_demo_config_builds_a_valid_user_config(data_home):
-    cfg = demo_config.build_user_config(6, data_home)
-    assert cfg.metric.name == "rmse"
-    assert cfg.metric.direction == "minimize"
-    assert cfg.time_col == "month_index"
-    assert cfg.target_col == "cnt"
-    assert cfg.num_boost_round > 0
-    # defaults in the demo space must be valid
-    for p in cfg.space:
-        p.__post_init__()  # re-validates bounds/choices/defaults
-    snap = cfg.loader()
-    assert {"month_index", "cnt"}.issubset(snap.columns)
+def test_demo_config_space_defaults_are_valid(data_home):
+    from hpo_template.space import validate_distributions
+
+    validate_distributions(
+        demo_config.make_estimator(), demo_config.param_distributions,
+        demo_config.param_defaults, mode="fresh",
+    )
+    data = demo_config.load_session_data(6, data_home)
+    assert data.cv.get_n_splits(data.X_fit, data.y_fit) == 1
+    assert set(data.X_fit.columns).isdisjoint({demo_config.time_col})
+
+
+def test_walkthrough_records_four_sessions_in_order(data_home, tmp_path):
+    tracking_uri = f"sqlite:///{tmp_path}/mlflow.db"
+    searches = run_demo.run_walkthrough(
+        tracking_uri, data_home,
+        fresh_trials=4, warm_trials=4, n_seeds=2, step_budget=20,
+    )
+    assert [s.mode for s in searches] == ["fresh", "warm", "greedy", "warm"]
+    assert [s.mode_run_ for s in searches] == ["fresh", "warm", "greedy", "warm"]
+    # chained parents
+    assert list(searches[1].parents) == [searches[0].parent_run_id_]
+    assert list(searches[3].parents) == [searches[1].parent_run_id_,
+                                         searches[2].parent_run_id_]
+    # each session was promoted; the first is a first promotion
+    from hpo_template import promotion
+
+    assert searches[0]._promotion_outcome.decision == promotion.DECISION_FIRST
+    for s in searches[1:]:
+        assert s._promotion_outcome.decision in (
+            promotion.DECISION_CHALLENGER,
+            promotion.DECISION_RETAINED,
+            promotion.DECISION_NO_BASELINE,
+        )
+    # four parent runs recorded, in order
+    from hpo_template import tracking
+
+    client = tracking.make_client(tracking_uri)
+    exp = client.get_experiment_by_name(demo_config.experiment_name)
+    runs = client.search_runs([exp.experiment_id])
+    parents = [r for r in runs
+               if r.data.tags.get(tracking.PARENT_ROLE_TAG)
+               == tracking.PARENT_ROLE_VALUE]
+    assert len(parents) == 4
+    assert all(r.info.status == "FINISHED" for r in parents)

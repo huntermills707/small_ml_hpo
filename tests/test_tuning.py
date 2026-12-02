@@ -1,17 +1,59 @@
-"""Tests for trainable.py and tuning.py (tasks 5.1-5.2)."""
+"""Tests for trainable.py and tuning.py (tasks 3.1-3.2)."""
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
+from lightgbm import LGBMRegressor
+from optuna.distributions import FloatDistribution, IntDistribution
 from ray import tune
+from sklearn.base import BaseEstimator, RegressorMixin
+from sklearn.metrics import get_scorer
+from sklearn.model_selection import KFold, PredefinedSplit
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
-from hpo_template import tracking
-from hpo_template.config import SessionSettings
 from hpo_template.seeds import Candidate
-from hpo_template.space import to_tune
-from hpo_template.trainable import lightgbm_trial
-from hpo_template.tuning import TrialRecorder, build_searcher, run_tuning
-from tests.conftest import good_seed
+from hpo_template.stepwise import StepwisePipeline
+from hpo_template.tuning import (
+    TrialRecorder,
+    build_searcher,
+    run_tuning,
+)
+from tests.conftest import good_config, make_tiny_frame
+
+SCORER = get_scorer("neg_root_mean_squared_error")
+DISTS = {
+    "model__learning_rate": FloatDistribution(low=0.01, high=0.3, log=True),
+    "model__num_leaves": IntDistribution(low=2, high=64),
+    "model__reg_alpha": FloatDistribution(low=1e-8, high=10.0, log=True),
+}
+
+
+def _estimator():
+    return StepwisePipeline([
+        ("scale", StandardScaler()),
+        ("model", LGBMRegressor(n_estimators=30, n_jobs=1,
+                                min_child_samples=1, verbosity=-1)),
+    ])
+
+
+def _data():
+    df = make_tiny_frame(n_months=4, rows_per_month=25)
+    X = df[["x1", "x2"]]
+    y = df["y"]
+    return X, y
+
+
+def _cv_folds(X):
+    return list(KFold(n_splits=3).split(X))
+
+
+def _single_split(X):
+    n = len(X)
+    split = np.full(n, -1)
+    split[int(n * 0.8):] = 0
+    return list(PredefinedSplit(split).split(X))
 
 
 def _candidate(config: dict, trial_id: str = "t1") -> Candidate:
@@ -25,83 +67,151 @@ def _run_config(tmp_path, name: str):
     return tune.RunConfig(storage_path=str(tmp_path), name=name, verbose=0)
 
 
-class _ProgressRecorder(tune.Callback):
-    """Records every intermediate result per trial."""
+def _tune(tmp_path, name, *, mode_run="fresh", seeds=(), n_trials=4,
+          enable_pruning=False, max_iter=30, grace_period=10,
+          reduction_factor=3, max_concurrent_trials=4, error_score=None,
+          n_startup_trials=0, recorder_extra=None, scorer=SCORER):
+    X, y = _data()
+    folds = _single_split(X) if enable_pruning else _cv_folds(X)
+    callbacks = list(recorder_extra or [])
+    run_config = _run_config(tmp_path, name)
+    run_config.callbacks = list(run_config.callbacks or []) + callbacks
+    return run_tuning(
+        mode_run=mode_run,
+        estimator=_estimator(),
+        param_distributions=DISTS,
+        X=X, y=y, folds=folds, scorer=scorer,
+        n_trials=n_trials,
+        seeds=list(seeds),
+        n_startup_trials=n_startup_trials,
+        sampler_seed=7,
+        enable_pruning=enable_pruning,
+        max_iter=max_iter,
+        grace_period=grace_period,
+        reduction_factor=reduction_factor,
+        max_concurrent_trials=max_concurrent_trials,
+        error_score=np.nan if error_score is None else error_score,
+        run_config=run_config,
+    )
 
-    def __init__(self) -> None:
-        self.by_trial: dict[str, list[int]] = {}
 
-    def on_trial_result(self, iteration, trials, trial, result, **info):
-        self.by_trial.setdefault(str(trial.trial_id), []).append(
-            result.get("training_iteration", -1)
+# --- 3.1 single-fit path -----------------------------------------------------
+
+def test_single_fit_trials_complete_with_fold_scores(tmp_path):
+    _, recorder = _tune(tmp_path, "single_fit", n_trials=3)
+    records = recorder.records
+    assert len(records) == 3
+    for rec in records:
+        assert rec.outcome(30) == "completed"
+        assert rec.steps is None  # not a stepwise trial
+        assert len(rec.split_scores) == 3
+        assert rec.metric_value("score") == pytest.approx(
+            float(np.mean(rec.split_scores))
+        )
+        assert rec.metric_value("score") < 0  # negated RMSE
+
+
+def test_stepwise_trials_report_steps_and_best_step(tmp_path):
+    _, recorder = _tune(tmp_path, "stepwise", n_trials=2, enable_pruning=True,
+                        max_iter=25, grace_period=25)
+    for rec in recorder.records:
+        assert rec.outcome(25) == "completed"
+        assert rec.steps == 25  # no early stopping configured
+        assert 1 <= rec.best_step <= 25
+        reports = [r for r in rec.results if "steps" in r and "outcome" not in r]
+        assert [r["steps"] for r in reports] == list(range(1, 26))
+
+
+def test_pruned_trial_recorded_as_pruned_not_failed(tmp_path):
+    _, recorder = _tune(tmp_path, "prune", n_trials=10, enable_pruning=True,
+                        max_iter=30, grace_period=5, reduction_factor=2,
+                        n_startup_trials=6)
+    outcomes = [r.outcome(30) for r in recorder.records]
+    assert "pruned" in outcomes, f"expected a pruned trial, got {outcomes}"
+    assert outcomes.count("completed") >= 1
+    assert "failed" not in outcomes
+
+
+class _FailingRegressor(BaseEstimator, RegressorMixin):
+    def __init__(self, fail: bool = True):
+        self.fail = fail
+
+    def fit(self, X, y):
+        raise RuntimeError("boom")
+
+    def predict(self, X):
+        return np.zeros(len(X))
+
+
+def test_failing_trial_recorded_failed_with_nan_error_score(tmp_path):
+    X, y = _data()
+    _, recorder = run_tuning(
+        mode_run="fresh",
+        estimator=Pipeline([("model", _FailingRegressor())]),
+        param_distributions={"model__fail": __import__("optuna").distributions
+                             .CategoricalDistribution(choices=(True,))},
+        X=X, y=y, folds=_cv_folds(X), scorer=SCORER,
+        n_trials=2, seeds=[], n_startup_trials=0, sampler_seed=1,
+        enable_pruning=False, max_iter=10, error_score=np.nan,
+        run_config=_run_config(tmp_path, "failing"),
+    )
+    for rec in recorder.records:
+        assert rec.outcome(10) == "failed"
+        assert rec.metric_value("score") != rec.metric_value("score")  # NaN
+
+
+def test_error_score_raise_fails_the_run(tmp_path):
+    X, y = _data()
+    with pytest.raises(RuntimeError, match="error_score='raise'"):
+        run_tuning(
+            mode_run="fresh",
+            estimator=Pipeline([("model", _FailingRegressor())]),
+            param_distributions={"model__fail": __import__("optuna").distributions
+                                 .CategoricalDistribution(choices=(True,))},
+            X=X, y=y, folds=_cv_folds(X), scorer=SCORER,
+            n_trials=1, seeds=[], n_startup_trials=0, sampler_seed=1,
+            enable_pruning=False, max_iter=10, error_score="raise",
+            run_config=_run_config(tmp_path, "raise"),
         )
 
 
-# --- 5.1 single trial ------------------------------------------------------
+# --- 3.2 ordering, greedy, concurrency -----------------------------------------
 
-def test_single_trial_reports_every_round(tiny_prepared, tiny_user_config, tmp_path):
-    recorder = _ProgressRecorder()
-    trainable = tune.with_parameters(
-        lightgbm_trial,
-        data=tiny_prepared,
-        fixed_params=tiny_user_config.fixed_params,
-        metric_name="rmse",
-        num_boost_round=tiny_user_config.num_boost_round,
-        early_stopping_rounds=tiny_user_config.early_stopping_rounds,
-        seed=0,
-    )
-    tuner = tune.Tuner(
-        trainable,
-        param_space=to_tune(tiny_user_config.space),
-        tune_config=tune.TuneConfig(
-            search_alg=tune.search.basic_variant.BasicVariantGenerator(
-                points_to_evaluate=[good_seed()]
-            ),
-            num_samples=1,
-            metric="rmse",
-            mode="min",
-        ),
-        run_config=tune.RunConfig(
-            storage_path=str(tmp_path), name="single", verbose=0,
-            callbacks=[recorder],
-        ),
-    )
-    grid = tuner.fit()
-    result = grid[0]
-    assert result.metrics["outcome"] == "completed"
-    assert result.metrics["best_iteration"] >= 1
-    assert result.metrics["rmse"] > 0
-
-    iterations = recorder.by_trial[str(result.metrics["trial_id"])]
-    assert iterations[0] == 1
-    assert iterations == list(range(1, iterations[-1] + 1)), (
-        "metric must be reported every training round"
-    )
-
-
-# --- 5.2a warm ordering ----------------------------------------------------
-
-def test_searcher_startup_threshold_counts_seeds_and_m(tiny_space):
-    seeds = [_candidate(good_seed()), _candidate(good_seed(lr=0.08), "t2")]
-    searcher = build_searcher(tiny_space, "rmse", "min", seeds, m=3, seed=1)
+def test_searcher_startup_threshold_counts_seeds_and_m():
+    seeds = [_candidate(good_config()), _candidate(good_config(lr=0.08), "t2")]
+    searcher = build_searcher(DISTS, seeds, m=3, seed=1)
     # proposal-based startup (design D3): seeds + m random, then guided
     assert searcher._sampler._startup_proposals == 2 + 3
     assert searcher._sampler._constant_liar
     assert searcher._points_to_evaluate == [c.config for c in seeds]
 
 
-def test_warm_run_proposes_seeds_then_random_then_tpe(
-    tiny_prepared, tiny_user_config, tmp_path
-):
-    seed_cfgs = [good_seed(), good_seed(lr=0.08, leaves=12)]
-    seeds = [_candidate(seed_cfgs[0], "t1"), _candidate(seed_cfgs[1], "t2")]
-    settings = SessionSettings(mode="warm", n=2, m=3, budget=8,
-                               parents=["s1"], gamma=0.8, seed=3)
-    _, recorder = run_tuning(
-        "warm", tiny_user_config, tiny_prepared, settings, seeds,
-        max_concurrent=1, grace_period=30,  # no pruning: order is what we test
-        run_config=_run_config(tmp_path, "warm_order"),
+def test_failed_placeholder_scores_do_not_become_optuna_observations():
+    from optuna.trial import TrialState
+
+    searcher = build_searcher(DISTS, [], m=0, seed=1)
+    searcher.suggest("failed")
+    searcher.on_trial_complete(
+        "failed", {"score": 1.0, "outcome": "failed"}
     )
+    failed = searcher._ot_study.trials[-1]
+    assert failed.state == TrialState.FAIL
+    assert failed.values is None
+
+    searcher.suggest("completed")
+    searcher.on_trial_complete(
+        "completed", {"score": -2.0, "outcome": "completed"}
+    )
+    completed = searcher._ot_study.trials[-1]
+    assert completed.state == TrialState.COMPLETE
+    assert completed.values == [-2.0]
+
+
+def test_warm_run_proposes_seeds_then_random_then_tpe(tmp_path):
+    seed_cfgs = [good_config(), good_config(lr=0.08, leaves=12)]
+    seeds = [_candidate(seed_cfgs[0], "t1"), _candidate(seed_cfgs[1], "t2")]
+    _, recorder = _tune(tmp_path, "warm_order", mode_run="warm", seeds=seeds,
+                        n_trials=8, max_concurrent_trials=1)
     records = recorder.records
     assert len(records) == 8
     # Seeds are proposed first, in order (trial-start order == proposal
@@ -110,98 +220,43 @@ def test_warm_run_proposes_seeds_then_random_then_tpe(
     assert records[1].config == seed_cfgs[1]
     later_configs = [r.config for r in records[2:]]
     assert all(c not in (seed_cfgs[0], seed_cfgs[1]) for c in later_configs)
-    assert all(set(c) == set(seed_cfgs[0]) for c in later_configs)
     assert all(r.outcome(30) == "completed" for r in records)
 
 
-# --- 5.2b greedy runs only the seeds ----------------------------------------
-
-def test_greedy_runs_exactly_the_seeds_unpruned(
-    tiny_prepared, tiny_user_config, tmp_path
-):
-    seed_cfgs = [good_seed(), good_seed(lr=0.08, leaves=12), good_seed(lr=0.03)]
+def test_greedy_runs_exactly_the_seeds_unpruned(tmp_path):
+    seed_cfgs = [good_config(), good_config(lr=0.08, leaves=12),
+                 good_config(lr=0.03)]
     seeds = [_candidate(c, f"t{i}") for i, c in enumerate(seed_cfgs)]
-    settings = SessionSettings(mode="greedy", n=3, parents=["s1"])
-    _, recorder = run_tuning(
-        "greedy", tiny_user_config, tiny_prepared, settings, seeds,
-        run_config=_run_config(tmp_path, "greedy"),
-    )
+    _, recorder = _tune(tmp_path, "greedy", mode_run="greedy", seeds=seeds,
+                        enable_pruning=True, max_iter=30)
     records = recorder.records
     assert len(records) == 3
     assert sorted(tuple(sorted(r.config.items())) for r in records) == \
         sorted(tuple(sorted(c.items())) for c in seed_cfgs)
     for r in records:
-        assert r.outcome(30) == "completed"
-        assert r.training_iteration > 0  # ran to its own stopping rule
+        assert r.outcome(30) == "completed"  # never pruned, even with ASHA off
+        assert r.steps == 30  # ran to its own stopping rule
 
-
-# --- 5.2c fresh prunes a clearly bad config ---------------------------------
-
-def test_fresh_prunes_clearly_bad_config(
-    tiny_prepared, tiny_user_config, tmp_path
-):
-    settings = SessionSettings(mode="fresh", m=6, budget=10, seed=5)
-    _, recorder = run_tuning(
-        "fresh", tiny_user_config, tiny_prepared, settings, seeds=[],
-        grace_period=5, reduction_factor=2,
-        run_config=_run_config(tmp_path, "fresh_prune"),
-    )
-    records = recorder.records
-    assert len(records) == 10
-    outcomes = [r.outcome(30) for r in records]
-    assert "pruned" in outcomes, f"expected a pruned trial, got {outcomes}"
-    assert outcomes.count("completed") >= 1
-
-
-# --- review regressions ------------------------------------------------------
 
 def test_error_before_start_creates_one_failed_record():
     recorder = TrialRecorder()
-    trial = SimpleNamespace(trial_id="abc123", config=good_seed())
+    trial = SimpleNamespace(trial_id="abc123", config=good_config())
     recorder.on_trial_error(0, [], trial)
     recorder.on_trial_start(0, [], trial)
     assert len(recorder.records) == 1
     assert recorder.records[0].outcome(30) == "failed"
 
 
-def test_mae_metric_trials_complete(tiny_prepared, tiny_space, tmp_path):
-    """LightGBM canonicalizes mae->l1; trials must still report and complete."""
-    from hpo_template.config import MetricConfig, UserConfig
-    from hpo_template.data import SplitConfig
-
-    cfg = UserConfig(
-        loader=lambda: None,
-        space=tiny_space,
-        fixed_params={"objective": "regression", "metric": "mae", "verbosity": -1},
-        metric=MetricConfig(name="mae", direction="minimize"),
-        time_col="month", target_col="y",
-        split=SplitConfig(val_window=1, test_window=1),
-        num_boost_round=30, early_stopping_rounds=8,
-    )
-    settings = SessionSettings(mode="greedy", n=1, parents=["s1"])
-    _, recorder = run_tuning(
-        "greedy", cfg, tiny_prepared, settings,
-        [_candidate(good_seed())],
-        run_config=_run_config(tmp_path, "mae_metric"),
-    )
-    rec = recorder.records[0]
-    assert rec.outcome(30) == "completed"
-    assert rec.metric_value("mae") is not None and rec.metric_value("mae") > 0
-
-
-def test_startup_boundary_under_simulated_concurrency(tiny_space):
-    """Finding-1 regression: Optuna's stock n_startup_trials counts
-    completions, so at concurrency K up to K-1 extra random trials slip in.
-    The startup gate here is proposal-based: trials are proposed two at a
-    time (completing each batch before proposing the next), so at proposal
-    index len(seeds)+m several trials are still pending; guided search must
-    begin exactly at the boundary regardless."""
-    seeds = [_candidate(good_seed()), _candidate(good_seed(lr=0.08, leaves=12), "t2")]
-    good_results = [10, 12, 9, 11, 8, 13, 9.5, 10.5]
-    bad_results = [50, 48, 51, 49, 52, 47, 50.5, 49.5]
+def test_startup_boundary_under_simulated_concurrency():
+    """Optuna's stock n_startup_trials counts completions, so at concurrency
+    K up to K-1 extra random trials slip in. The startup gate here is
+    proposal-based: guided search must begin exactly at the boundary."""
+    seeds = [_candidate(good_config()), _candidate(good_config(lr=0.08, leaves=12), "t2")]
+    good_results = [-10, -12, -9, -11, -8, -13, -9.5, -10.5]
+    bad_results = [-50, -48, -51, -49, -52, -47, -50.5, -49.5]
 
     def drive(results, batch: int):
-        searcher = build_searcher(tiny_space, "rmse", "min", seeds, m=2, seed=11)
+        searcher = build_searcher(DISTS, seeds, m=2, seed=11)
         configs = []
         pending = []
         for i, result in enumerate(results):
@@ -210,7 +265,7 @@ def test_startup_boundary_under_simulated_concurrency(tiny_space):
             pending.append((tid, result))
             if len(pending) >= batch:
                 for ptid, pr in pending:
-                    searcher.on_trial_complete(ptid, {"rmse": pr,
+                    searcher.on_trial_complete(ptid, {"score": pr,
                                                       "training_iteration": 1})
                 pending = []
         return configs
@@ -227,83 +282,92 @@ def test_startup_boundary_under_simulated_concurrency(tiny_space):
         assert good[5] != bad[5]
 
 
-def test_startup_trials_are_seeds_then_random_then_tpe(tiny_space):
-    """Task 5.2(a) mechanism: seeds are proposed first, then m random
-    trials, then guided search (design D3, enforced proposal-based by
-    _StartupTPESampler). Random startup draws are result-independent; guided
-    draws respond to trial results."""
-    seeds = [_candidate(good_seed()), _candidate(good_seed(lr=0.08, leaves=12), "t2")]
-    # varied rewards: TPE only diverges from prior draws once the reward
-    # distributions of the two streams actually differ
-    good_results = [10, 12, 9, 11, 8, 13, 9.5, 10.5, 8.5, 11.5, 9.8, 10.2]
-    bad_results = [50, 48, 51, 49, 52, 47, 50.5, 49.5, 52.5, 48.5, 50.2, 49.8]
+def test_startup_trials_are_seeds_then_random_then_tpe():
+    seeds = [_candidate(good_config()), _candidate(good_config(lr=0.08, leaves=12), "t2")]
+    good_results = [-10, -12, -9, -11, -8, -13, -9.5, -10.5, -8.5, -11.5, -9.8, -10.2]
+    bad_results = [-50, -48, -51, -49, -52, -47, -50.5, -49.5, -52.5, -48.5, -50.2, -49.8]
 
     def drive(results):
-        searcher = build_searcher(tiny_space, "rmse", "min", seeds, m=2, seed=7)
+        searcher = build_searcher(DISTS, seeds, m=2, seed=7)
         configs = []
         for i, result in enumerate(results):
             tid = f"ray_{i:05d}"
             configs.append(dict(searcher.suggest(tid)))
-            searcher.on_trial_complete(tid, {"rmse": result,
+            searcher.on_trial_complete(tid, {"score": result,
                                              "training_iteration": 1})
         return configs
 
     good = drive(good_results)
     bad = drive(bad_results)
-    # seeds are proposed first, in order
     assert good[0] == seeds[0].config
     assert good[1] == seeds[1].config
-    # the m random startup trials (positions 2..3) ignore trial results
-    assert good[2] == bad[2]
-    assert good[3] == bad[3]
+    assert good[2] == bad[2] and good[3] == bad[3]  # random startup ignores results
     assert good[2] not in (seeds[0].config, seeds[1].config)
-    # guided search late in the run responds to trial results
-    assert good[-1] != bad[-1]
+    assert good[-1] != bad[-1]  # guided search responds to trial results
     assert good[-2] != bad[-2]
 
 
-def test_full_length_trial_records_best_metric(tiny_prepared, tiny_user_config,
-                                               tmp_path):
-    """A trial that runs every round (no early stop) is stopped by ASHA at
-    max_t; its recorded metric must be the best round's, not the last."""
-    import dataclasses
+class _ConcurrencyProbe(tune.Callback):
+    def __init__(self):
+        self.active = 0
+        self.max_active = 0
 
-    cfg = dataclasses.replace(tiny_user_config, early_stopping_rounds=1000)
-    settings = SessionSettings(mode="greedy", n=1, parents=["s1"])
-    _, recorder = run_tuning(
-        "greedy", cfg, tiny_prepared, settings,
-        [_candidate(good_seed())],
-        run_config=_run_config(tmp_path, "full_length"),
-    )
+    def on_trial_start(self, iteration, trials, trial, **info):
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+
+    def on_trial_complete(self, iteration, trials, trial, **info):
+        self.active -= 1
+
+    def on_trial_error(self, iteration, trials, trial, **info):
+        self.active -= 1
+
+
+def test_max_concurrent_trials_caps_overlap(tmp_path):
+    probe = _ConcurrencyProbe()
+    _, recorder = _tune(tmp_path, "concurrency", n_trials=6,
+                        max_concurrent_trials=2, recorder_extra=[probe])
+    assert len(recorder.records) == 6
+    assert probe.max_active <= 2
+
+
+def test_full_length_stepwise_trial_records_best_score(tmp_path):
+    """A trial that runs every step is stopped by ASHA at max_t; its recorded
+    score must be the best step's, not the last."""
+    _, recorder = _tune(tmp_path, "full_length", mode_run="warm",
+                        seeds=[_candidate(good_config())], n_trials=1,
+                        enable_pruning=True, max_iter=30, grace_period=30)
     rec = recorder.records[0]
     assert rec.outcome(30) == "completed"
-    assert rec.training_iteration == 30
-    assert rec.best_iteration is not None and 1 <= rec.best_iteration <= 30
-    stream = [r["rmse"] for r in rec.results if "rmse" in r]
-    assert rec.metric_value("rmse") == min(stream)
-    rows = tracking.build_trials_rows(
-        recorder, metric_name="rmse", data_version="v",
-        num_boost_round=30,
-    )
-    assert rows[0].best_iteration == rec.best_iteration
+    assert rec.steps == 30
+    assert rec.best_step is not None and 1 <= rec.best_step <= 30
+    stream = [r["score"] for r in rec.results if "score" in r]
+    assert rec.metric_value("score") == max(stream)
+    step_reports = [r for r in rec.results if "steps" in r and "outcome" not in r]
+    best_report = max(step_reports, key=lambda r: r["score"])
+    assert rec.best_step == best_report["steps"]
 
 
-def test_full_length_asha_trial_records_best_round(
-    tiny_prepared, tiny_user_config, tmp_path
-):
-    import dataclasses
+def test_all_nan_stepwise_trial_recorded_failed(tmp_path):
+    def nan_scorer(estimator, X, y):
+        return float("nan")
 
-    cfg = dataclasses.replace(tiny_user_config, early_stopping_rounds=1000)
-    settings = SessionSettings(
-        mode="warm", n=1, m=0, budget=1, parents=["s1"]
+    _, recorder = _tune(tmp_path, "nan_stepwise", n_trials=2,
+                        enable_pruning=True, max_iter=10, grace_period=5,
+                        scorer=nan_scorer)
+    assert recorder.records
+    for rec in recorder.records:
+        assert rec.outcome(10) == "failed"
+
+
+def test_all_nan_single_fit_trial_recorded_failed(tmp_path):
+    def nan_scorer(estimator, X, y):
+        return float("nan")
+
+    _, recorder = _tune(
+        tmp_path, "nan_single_fit", n_trials=2, scorer=nan_scorer
     )
-    _, recorder = run_tuning(
-        "warm", cfg, tiny_prepared, settings, [_candidate(good_seed())],
-        run_config=_run_config(tmp_path, "full_length_asha"),
-    )
-    rec = recorder.records[0]
-    assert rec.outcome(30) == "completed"
-    reports = [r for r in rec.results if "rmse" in r and "outcome" not in r]
-    best_report = min(reports, key=lambda r: r["rmse"])
-    assert rec.best_iteration == best_report["boosting_rounds"]
-    assert rec.metric_value("rmse") == best_report["rmse"]
+    assert recorder.records
+    for rec in recorder.records:
+        assert rec.outcome(30) == "failed"
+        assert len(rec.split_scores) == 3

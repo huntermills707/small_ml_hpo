@@ -1,126 +1,222 @@
 # hpo-template
 
 A small-data MLOps template for hyperparameter optimization with **Ray Tune +
-Optuna (TPE + ASHA) + MLflow**, using **LightGBM** on tabular data. Models and
-data are small enough that no sharding or distributed training is needed.
+Optuna (TPE + ASHA) + MLflow**, driven from Python through a scikit-learn
+style search estimator. Models and data are small enough that no sharding or
+distributed training is needed.
 
 The template carries good *configurations* (not model weights) forward across
 data refreshes, keeps scores honest when the data changes underneath them, and
 promotes a new model only when it beats the current champion on data the search
 never saw.
 
-## Run modes
-
-Each session runs in exactly one mode:
-
-| Mode | What it does |
-|---|---|
-| `fresh` | A new search: `m` random trials, then guided (TPE) search, up to the trial budget. |
-| `warm` | The best `n` configs from the parent sessions you name are re-evaluated first on the current data, then `m` random trials, then guided search. ASHA-pruned. |
-| `greedy` | No search: exactly the best `n` configs from the parent sessions, retrained on the current data. FIFO, never pruned. |
-
-Every session ends with champion/challenger promotion: the best new config and
-the current champion are refit on the current snapshot and compared on a
-held-out test set; the winner is registered as a new model version carrying
-the `champion` alias.
-
 ## Quickstart
 
-```bash
-uv sync
-uv run hpo run --mode fresh --m 4 --budget 12 --label run-1
+The workflow looks like a scikit-learn search: load data, split it, define a
+pipeline and a search space, `fit` a search object, score on held-out data,
+inspect results. (This exact script runs in the test suite.)
+
+```python
+import numpy as np
+import pandas as pd
+from lightgbm import LGBMRegressor
+from optuna.distributions import FloatDistribution, IntDistribution
+from sklearn.model_selection import PredefinedSplit
+from sklearn.preprocessing import StandardScaler
+
+from hpo_template import HPOSearchCV, StepwisePipeline
+
+# 1. Load and split your data (here: synthetic).
+rng = np.random.default_rng(0)
+X = pd.DataFrame({"x1": rng.normal(size=400), "x2": rng.normal(size=400)})
+y = 2 * X["x1"] + X["x2"] + rng.normal(scale=0.1, size=400)
+X_train, X_test = X.iloc[:320], X.iloc[320:]
+y_train, y_test = y.iloc[:320], y.iloc[320:]
+
+# One validation split (the last 20% of the training rows) enables pruning.
+fold = np.full(len(X_train), -1)
+fold[-64:] = 0
+
+# 2. Define the pipeline and the search space.
+estimator = StepwisePipeline([
+    ("scale", StandardScaler()),
+    ("model", LGBMRegressor(n_estimators=100, verbosity=-1)),
+])
+param_distributions = {
+    "model__learning_rate": FloatDistribution(0.01, 0.3, log=True),
+    "model__num_leaves": IntDistribution(8, 64),
+}
+
+# 3. Fit the search: one fit runs one HPO session.
+search = HPOSearchCV(
+    estimator,
+    param_distributions,
+    cv=PredefinedSplit(fold),
+    scoring="neg_root_mean_squared_error",
+    n_trials=4,
+    enable_pruning=True,
+    max_iter=100,
+    random_state=0,
+)
+search.fit(X_train, y_train)
+
+# 4. Score on held-out data and inspect.
+print(search.score(X_test, y_test))
+search.summary()
 ```
 
-The default `user_config.py` uses a small synthetic dataset so this works out
-of the box. State lives in a local SQLite store (`./mlruns/mlflow.db`,
-created on first run); inspect it with:
+State lives in a local SQLite store (`./mlruns/mlflow.db`, created on first
+run, or `MLFLOW_TRACKING_URI` / `tracking_uri=`); inspect it with:
 
 ```bash
 uv run mlflow ui --backend-store-uri sqlite:///$PWD/mlruns/mlflow.db
 ```
 
-Then re-use what the search learned:
+## Run modes
 
-```bash
-# find the parent run id of the first session, then:
-uv run hpo run --mode warm --parents <run-id> --n 3 --m 2 --budget 12 --label run-2 --seed 2
-uv run hpo run --mode greedy --parents <run-id> --n 3 --label run-3 --seed 3
+Each `fit` runs exactly one session, in one mode:
+
+| Mode | What it does |
+|---|---|
+| `fresh` | A new search: `n_startup_trials` random trials, then guided (TPE) search, up to `n_trials`. |
+| `warm` | The best `n_seeds` configs from the parent sessions you name are re-evaluated first on the current data, then `n_startup_trials` random trials, then guided search. |
+| `greedy` | No search: exactly the best `n_seeds` configs from the parent sessions, retrained verbatim on the current data. FIFO, never pruned. |
+
+`parents` takes **parent run IDs** (strings), so chained searches work the
+same in one process and across processes:
+
+```python
+s1 = HPOSearchCV(estimator, param_distributions, ...).fit(X_train, y_train)
+s2 = HPOSearchCV(estimator, param_distributions, ...,
+                 mode="warm", parents=[s1.parent_run_id_],
+                 n_seeds=3, n_startup_trials=2, n_trials=8).fit(X_train, y_train)
+s3 = HPOSearchCV(estimator, param_distributions, ...,
+                 mode="greedy", parents=[s2.parent_run_id_],
+                 n_seeds=3).fit(X_train, y_train)
 ```
 
-Use a different `--seed` per session: with the same seed, the random startup
-trials repeat the identical random stream, and with bad luck can re-propose a
-seed config as a "random" trial.
+Mode-specific parameters: `n_trials` (total budget), `n_seeds` (configs
+carried from parents), `n_startup_trials` (random trials before TPE), `gamma`
+(age discount in `(0, 1]`: a candidate from a parent `k` sessions back scores
+`percentile * gamma**k`), and `policy` for added hyperparameters (`"defaults"`
+fills declared `param_defaults` into old configs; `"fresh"` forces a fresh
+start).
 
-## How a session works
+**Warm vs greedy when the space changed.** In `warm`, seeds outside the
+current distributions are dropped with a `SeedDroppedWarning` (each drop is
+also recorded on the parent run); removed or type-changed hyperparameters
+force a fallback to `fresh`, recorded as `fallback_reason_`. `greedy` ignores
+the search space entirely: it retrains the parents' configs verbatim,
+skipping distribution and default validation, and fails only if the estimator
+itself rejects a parameter name. Use a different `random_state` per session:
+with the same seed, the random startup trials repeat the identical random
+stream.
 
-1. The **loader** returns the current data snapshot (a full replacement, never
-   an increment); an optional **hook** preprocesses it.
-2. The snapshot is split by the time column into train / validation / test,
-   and a content-derived **data version** (a SHA-256 over the split contents
-   and split config) identifies exactly what was trained on. Scores are only
-   ever compared within one data version.
-3. For `warm`/`greedy`, the named **parent sessions** are loaded from their
-   `trials.jsonl` tables. Candidates are ranked *within* each parent session
-   (percentiles, never raw scores), discounted by age (`gamma^age`), merged,
-   de-duplicated, filtered against the current search space, and cut to `n`.
-4. Trials train LightGBM from scratch, reporting the validation metric every
-   boosting round; ASHA prunes poor trials in `fresh`/`warm` (greedy never
-   prunes). Every trial is a child run nested under the session's parent run.
-5. **Promotion**: the challenger (best completed trial) and the champion are
-   refit on train+validation, scored on the held-out test set, and the winner
-   becomes a new registered version with the `champion` alias. A retained
-   champion still gains a fresh version trained on the current snapshot.
+## Cross-validation and scoring
 
-Search-space safety: seeds are dropped when they fall outside the current
-bounds (each drop recorded on the parent run); removed hyperparameters (or
-type changes) force a fresh start — `warm` falls back to `fresh` and records
-why; `greedy` fails. Added hyperparameters follow `--policy defaults` (fill
-declared defaults) or `--policy fresh` (force a fresh start).
+`cv` accepts everything `sklearn.model_selection.check_cv` accepts: an
+integer, a splitter object, or an iterable of index pairs. `groups` passed to
+`fit(X, y, groups=...)` reach group-aware splitters. An integer `cv` with a
+classifier stratifies, as in scikit-learn.
 
-Changing the space can also strand the champion: if its config no longer
-matches the space (a hyperparameter was removed, or one was added without a
-usable default), promotion has no baseline to compare against. The session
-checks this before running any trials and fails with an error naming the
-hyperparameter, so no budget is spent. Pass `--allow-no-baseline` to run
-anyway and promote the session's best config with the decision "promoted
-without baseline".
+`scoring` accepts a scorer name or scorer object; greater is always better,
+so error metrics go through their negated scorers
+(`"neg_root_mean_squared_error"`) or scorers declared with
+`greater_is_better=False`. The scorer drives ranking, pruning, seed
+selection and promotion. `scoring=None` uses the estimator's own `score`.
 
-## Adapting the template
+## StepwisePipeline and pruning
 
-Edit `user_config.py` — the only file you need to change. Each field:
+`enable_pruning=True` prunes poor trials early with ASHA, and requires:
 
-| Field | What it is |
-|---|---|
-| `time_col` | Column used for the temporal split: numeric periods or datetimes. It is the split key, not a feature — engineered time features belong in the loader/hook as numeric columns. |
-| `target_col` | The column the model predicts. |
-| `loader()` | Returns the **complete** current snapshot as one DataFrame, including `time_col` and `target_col`. Replace the synthetic default with your own snapshot query. |
-| `hook` | Optional preprocessing applied before splitting; `None` (the default) means the snapshot is used exactly as loaded. An example sliding-window hook is included in `user_config.py` as a comment-style starting point. Must return the full preprocessed snapshot. |
-| `split` | `SplitConfig(val_window=..., test_window=...)`: window lengths in the units of `time_col` (ints) or `pd.DateOffset`s. The test set is the most recent window; validation the one before; everything earlier trains. |
-| `metric` | `MetricConfig(name=..., direction="minimize"\|"maximize")`. `name` is a LightGBM eval metric; the test-set comparison supports `rmse`, `mae`/`l1`, `mse`/`l2`, `r2`. |
-| `fixed_params` | LightGBM parameters fixed for every trial (objective, etc.). Searchable hyperparameters belong in `space`. |
-| `num_boost_round` | Maximum boosting rounds per trial; ASHA brackets run up to this. |
-| `early_stopping_rounds` | LightGBM's own patience, per trial. |
-| `space` | List of `Param(name, kind, low=, high=, choices=, default=)` with kinds `float`, `logfloat`, `int` (bounds inclusive), `categorical`. `default` is optional; declared defaults fill added hyperparameters into seeds under the `defaults` policy. |
-| `experiment_name` | MLflow experiment for all sessions of this template instance. |
-| `model_name` | Registered model used for promotion. |
-| `promotion_margin` | The challenger must beat the champion by **more than** this margin (in metric units) to be promoted. |
+- a `StepwisePipeline` whose final estimator trains step by step — LightGBM's
+  scikit-learn estimators (one step per boosting round) or any estimator with
+  `partial_fit` (one step per pass), and
+- a **single validation split** (`cv` yielding exactly one split, e.g.
+  `PredefinedSplit` or `ShuffleSplit(n_splits=1)`), which is how ASHA is
+  normally used.
 
-Your responsibilities when using `warm`/`greedy`:
+With multi-fold cross-validation, run with `enable_pruning=False`: every
+trial is then a single fit per fold and nothing is pruned. A final step such
+as `CalibratedClassifierCV` is not step-wise (a documented limitation); it
+runs unpruned.
 
-- **Choose parent runs deliberately.** Seeds come only from the parent run
-  IDs you name; each must be a finished session with a trials table. Name
-  sessions that ran on data comparable to today's.
-- **Choose `gamma`.** Candidates from the most recent named parent are aged 0,
-  the next 1, and so on; effective score is `percentile * gamma^age`. `gamma`
-  must be in `(0, 1]`.
-- **Declare defaults for new hyperparameters** if you want the `defaults`
-  policy to carry old configs forward.
-- **Vary `--seed` between sessions** so random startup trials differ.
+`max_iter` is ASHA's step budget (`max_t`), **not** an estimator setting: the
+search never changes the final estimator's parameters, so a fixed or searched
+LightGBM `n_estimators` is honored. Step-wise training ends at the
+estimator's own length, its configured early stopping (measured on the
+scorer value; `grace_period`/`reduction_factor` configure the pruning
+schedule), or `max_iter`, whichever comes first. The step with the best
+validation score is the trial's *training length*: the search's refit and
+promotion refits train the final estimator for exactly that many steps.
+
+## Classification
+
+Classifiers work as in scikit-learn: stratified folds for integer `cv`,
+scorers like `roc_auc`, `neg_log_loss` and `f1_macro`, and
+calibration/threshold meta-estimators inside the pipeline (unpruned). A
+fitted search exposes `classes_`; `predict_proba` columns follow `classes_`
+order; models are trained on, and predict, the original labels — including
+registered champions loaded from the registry.
+
+## Data provenance
+
+Splitting is yours; provenance is automatic. The data passed to `fit` is
+logged to the session's parent run as an MLflow **training dataset input**,
+and the data passed to `score`/`promote` as a **test dataset input**, each
+with a full-content digest (every row, in order, with column names and
+dtypes — MLflow's default digest only samples leading rows, so the template
+supplies its own). The CV splitter, a digest of the materialized folds, and
+a best-effort scorer description are recorded alongside, so sessions on
+identical data with different folds or metrics are distinguishable. An
+optional `data_label` adds a human-readable name.
+
+For temporal data, `temporal_split(df, time_col, window)` splits off the most
+recent window (an int in the time column's units, or a `pd.DateOffset`);
+applied twice it yields test, validation and training sets.
+
+## Promotion
+
+`fit` alone never touches the registry. Promotion is an explicit step:
+
+```python
+search.fit(X_train, y_train)
+search.promote(X_test, y_test)   # refit, compare, register
+```
+
+`promote` refits the current champion's config on the data retained by `fit`
+(a fitted search keeps its training data and folds for exactly this, so a
+pickled search is as large as its data), scores champion and challenger with
+the session's scorer on the test data, and registers the winner as a new
+model version carrying the `champion` alias. The challenger must win by more
+than `promotion_margin` (in scorer units). A retained champion still gains a
+new version refit on the current data. Both refits use one common, recorded
+refit seed (derived from `random_state`, or generated and logged when it is
+`None`), applied to every `random_state` parameter after the config is
+resolved — the registered version stores the actual seeded config.
+
+Champion configs must be runnable: same estimator identity (step names plus
+each step type's `module:qualname`) in every mode, current-space names in
+fresh/warm (out-of-bounds values are fine), verbatim `set_params` acceptance
+in greedy. An unrunnable champion fails the session before any trial runs
+unless `allow_no_baseline=True`, which promotes the challenger with the
+decision "promoted without baseline". Each fitted search can be promoted
+once; failures are recorded on the parent run (`hpo.promotion_error`) without
+changing its completed status.
+
+## Tracking
+
+Every session is one parent run (parameters, search-space definition and
+fingerprint, estimator identity, CV and scorer provenance, data version) with
+one child run per trial and a `trials.jsonl` table. `fit` marks the parent
+FINISHED; `score` and `promote` log to it afterwards (test scores, test
+datasets, promotion decision), and their errors are recorded as tags without
+changing its status — a failed `score` never costs you a seed source.
 
 ## Running the demo
 
 The demo simulates monthly full data snapshots from the public Bike Sharing
-(hourly) dataset and walks through the three modes plus promotion:
+(hourly) dataset and walks through the modes plus promotion:
 
 1. a `fresh` session on snapshot 6,
 2. a `warm` session on snapshot 7, seeded from session 1,
@@ -137,48 +233,34 @@ uv sync
 uv run python demo/run_demo.py
 ```
 
-Expected output (scores vary slightly by machine):
-
-```
-Bike Sharing demo: monthly snapshots, fresh -> warm -> greedy -> warm
-
-=== session 1: fresh on snapshot 6 ===
-  session:     <parent-run-id>
-  mode:        requested=fresh run=fresh
-  data:        version=<sha256> label=snapshot-6
-  trials:      12 (seed shortfall=0, dropped=0)
-  best val:    42.1234
-  test scores: champion=n/a challenger=n/a
-  promotion:   first promotion (champion version 1)
-
-=== session 2: warm on snapshot 7 (parents: session 1) ===
-  ...
-  promotion:   champion retained (champion version 2)
-
-=== session 3: greedy on snapshot 8 (parents: session 2) ===
-  ...
-  promotion:   champion retained (champion version 3)
-
-=== session 4: warm on snapshot 9 (parents: sessions 2+3, gamma=0.8) ===
-  ...
-  promotion:   champion retained (champion version 4)
-```
-
-The walkthrough writes a fresh tracking store and registry to `./demo_runs/`
-(sqlite). Inspect the four parent runs with their nested trial runs, the
-`trials.jsonl` table on each parent, and the registered model's versions with
-the `champion` alias on the latest:
+Each session prints its summary (mode requested and run, data version, trial
+outcomes, best validation score, test scores, promotion decision). The
+walkthrough writes a fresh tracking store and registry to `./demo_runs/`:
 
 ```bash
 uv run mlflow ui --backend-store-uri sqlite:///$PWD/demo_runs/mlflow.db
 ```
 
-The demo also ships a sliding-window preprocessing hook (off by default). To
-keep only the most recent 6 months before splitting, edit `demo/demo_config.py`:
+The demo script also shows the sliding-window preprocessing example (off by
+default): pass `sliding_window_months=6` to keep only the most recent 6
+months before splitting.
 
-```python
-hook = bikes.make_sliding_window_hook(6)
-```
+## Migrating from the CLI template
+
+The `hpo` CLI, `user_config.py`, `UserConfig`/`SessionSettings`, the
+loader/hook/`SplitConfig` pipeline and the `Param` search space are removed;
+the API above replaces them (a CLI may be layered back later). For tracking
+stores written by the old template:
+
+- **Old parent sessions** recorded bare hyperparameter names
+  (`learning_rate`, not `model__learning_rate`), so a warm session naming one
+  falls back to fresh with the name mismatch as the recorded reason. Seed
+  from sessions recorded by the new API instead.
+- **Old champions** carry no estimator identity and read as
+  `legacy-lightgbm`, so they are not runnable against any current estimator:
+  promote once with `allow_no_baseline=True`, or start a new `model_name`.
+- Sessions recorded by the old template keep their recorded metric direction
+  for seed ranking; new sessions always record `maximize`.
 
 ## Development
 

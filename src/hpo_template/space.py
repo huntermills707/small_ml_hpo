@@ -1,9 +1,18 @@
-"""Search-space definition, fingerprint, compatibility check, Ray Tune conversion.
+"""Search space over Optuna distributions: validation, fingerprint, compatibility.
 
-Design D2: we define our own search space (``Param``/``Space``) rather than
-using Ray Tune or Optuna objects as the source of truth, because the specs need
-declared defaults, fingerprints and membership checks. ``to_tune`` converts the
-definition for Ray Tune; ``OptunaSearch`` accepts that format.
+Design D5: the search space is a mapping of nested estimator parameter names
+(``step__param``) to Optuna distributions, with optional defaults declared
+separately in ``param_defaults``. Ray's ``OptunaSearch`` takes the mapping
+directly, so there is no conversion layer.
+
+- Fresh and warm sessions validate names against the estimator's deep
+  parameters and defaults against their distributions during ``fit``.
+- Greedy sessions skip that semantic validation; the definitions are only
+  serialized for provenance.
+- The fingerprint is a SHA-256 of the canonical JSON of the serialized
+  distributions plus defaults, so it is independent of mapping order.
+- Compatibility compares distribution kinds: a change of class, ``log`` or
+  ``step`` counts as both removed and added.
 """
 
 from __future__ import annotations
@@ -12,223 +21,188 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass, field
-from typing import Any, Iterator
+from typing import Any
 
-KINDS = ("float", "logfloat", "int", "categorical")
+from optuna.distributions import (
+    BaseDistribution,
+    CategoricalDistribution,
+    FloatDistribution,
+    IntDistribution,
+    distribution_to_json,
+    json_to_distribution,
+)
+from sklearn.base import clone
 
-_MISSING: Any = object()
+MODES = ("fresh", "warm", "greedy")
+POLICIES = ("fresh", "defaults")
 
 
 def _canonical_json(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
 
-@dataclass(frozen=True)
-class Param:
-    """One hyperparameter: name, kind, bounds or choices, optional default."""
-
-    name: str
-    kind: str
-    low: float | int | None = None
-    high: float | int | None = None
-    choices: tuple | None = None
-    default: Any = _MISSING
-
-    def __post_init__(self) -> None:
-        if self.kind not in KINDS:
-            raise ValueError(
-                f"hyperparameter '{self.name}': unknown kind '{self.kind}'"
-                f" (valid kinds: {', '.join(KINDS)})"
-            )
-        if self.kind == "categorical":
-            if self.choices is None or len(self.choices) == 0:
-                raise ValueError(
-                    f"hyperparameter '{self.name}': categorical requires non-empty choices"
-                )
-            object.__setattr__(self, "choices", tuple(self.choices))
-            if any(c is None for c in self.choices):
-                raise ValueError(
-                    f"hyperparameter '{self.name}': choices must not contain None"
-                )
-            if self.low is not None or self.high is not None:
-                raise ValueError(
-                    f"hyperparameter '{self.name}': categorical takes choices, not bounds"
-                )
-        else:
-            if self.low is None or self.high is None:
-                raise ValueError(
-                    f"hyperparameter '{self.name}': {self.kind} requires low and high"
-                )
-            if not self.low < self.high:
-                raise ValueError(
-                    f"hyperparameter '{self.name}': low must be below high"
-                )
-            if self.kind == "logfloat" and self.low <= 0:
-                raise ValueError(
-                    f"hyperparameter '{self.name}': logfloat requires low > 0"
-                )
-            if self.kind == "int":
-                if not isinstance(self.low, int) or not isinstance(self.high, int):
-                    raise ValueError(
-                        f"hyperparameter '{self.name}': int bounds must be integers"
-                    )
-            if self.choices is not None:
-                raise ValueError(
-                    f"hyperparameter '{self.name}': {self.kind} takes bounds, not choices"
-                )
-        if self.default is not _MISSING:
-            if self.default is None:
-                raise ValueError(
-                    f"hyperparameter '{self.name}': declared default must not be None"
-                )
-            offender = self._value_offense(self.default)
-            if offender:
-                raise ValueError(
-                    f"hyperparameter '{self.name}': declared default {self.default!r}"
-                    f" is outside its {offender}"
-                )
-
-    def _value_offense(self, value: Any) -> str | None:
-        """Return a short description of why ``value`` is out of range, or None."""
-        if self.kind == "categorical":
-            if value not in self.choices:
-                return f"choices {list(self.choices)}"
-            return None
-        if isinstance(value, float) and math.isnan(value):
-            return f"bounds [{self.low}, {self.high}]"
-        if self.kind == "int" and not isinstance(value, int):
-            return "integer range"
-        try:
-            if value < self.low or value > self.high:  # type: ignore[operator]
-                return f"bounds [{self.low}, {self.high}]"
-        except TypeError:
-            return f"bounds [{self.low}, {self.high}]"
-        return None
-
-    def to_dict(self) -> dict[str, Any]:
-        d: dict[str, Any] = {"name": self.name, "kind": self.kind}
-        if self.kind == "categorical":
-            d["choices"] = list(self.choices) if self.choices is not None else []
-        else:
-            d["low"] = self.low
-            d["high"] = self.high
-        d["default"] = None if self.default is _MISSING else self.default
-        return d
-
-    @staticmethod
-    def from_dict(d: dict[str, Any]) -> "Param":
-        default = d.get("default", None)
-        return Param(
-            name=d["name"],
-            kind=d["kind"],
-            low=d.get("low"),
-            high=d.get("high"),
-            choices=tuple(d["choices"]) if d.get("choices") is not None else None,
-            default=_MISSING if default is None else default,
-        )
+def distribution_kind(d: BaseDistribution) -> tuple:
+    """Identity of a distribution for compatibility: class, log and step."""
+    return (
+        type(d).__name__,
+        bool(getattr(d, "log", False)),
+        getattr(d, "step", None),
+    )
 
 
-class Space:
-    """An ordered collection of params; identity is order-independent."""
+def _contains(d: BaseDistribution, value: Any) -> bool:
+    """Whether ``value`` lies inside the distribution.
 
-    def __init__(self, params: list[Param] | tuple[Param, ...]):
-        names = [p.name for p in params]
-        dupes = {n for n in names if names.count(n) > 1}
-        if dupes:
-            raise ValueError(f"duplicate hyperparameter names: {sorted(dupes)}")
-        self._params = tuple(params)
-
-    def __iter__(self) -> Iterator[Param]:
-        return iter(self._params)
-
-    def __len__(self) -> int:
-        return len(self._params)
-
-    def __getitem__(self, name: str) -> Param:
-        for p in self._params:
-            if p.name == name:
-                return p
-        raise KeyError(name)
-
-    @property
-    def names(self) -> list[str]:
-        return [p.name for p in self._params]
-
-    def to_dicts(self) -> list[dict[str, Any]]:
-        return [p.to_dict() for p in self._params]
-
-    @staticmethod
-    def from_dicts(dicts: list[dict[str, Any]]) -> "Space":
-        return Space([Param.from_dict(d) for d in dicts])
-
-    def fingerprint(self) -> str:
-        """SHA-256 of the canonical JSON (params sorted by name, keys sorted)."""
-        canonical = sorted(self.to_dicts(), key=lambda d: d["name"])
-        return hashlib.sha256(_canonical_json(canonical).encode("utf-8")).hexdigest()
-
-    def check_value(self, name: str, value: Any) -> str | None:
-        """Return a reason string if ``value`` is outside the param's range."""
-        return self[name]._value_offense(value)
-
-    def config_offender(
-        self, config: dict[str, Any], extra_defaults: dict[str, Any] | None = None
-    ) -> str | None:
-        """Name of the first hyperparameter whose value falls outside the space.
-
-        ``extra_defaults`` are values (already merged into ``config``) that exist
-        only because of a declared default under the ``defaults`` policy; they
-        are checked against their declared default exactly, not treated as
-        out-of-space when at the default.
-        """
-        for name in self.names:
-            if name not in config:
-                if extra_defaults and name in extra_defaults:
-                    continue
-                return name  # missing value: caller decides if that is allowed
-            reason = self.check_value(name, config[name])
-            if reason is not None:
-                return name
-        return None
-
-    def fill_defaults(self, config: dict[str, Any], names: list[str]) -> dict[str, Any]:
-        """Return a copy of ``config`` with declared defaults filled for ``names``."""
-        out = dict(config)
-        for name in names:
-            p = self[name]
-            if p.default is _MISSING:
-                raise ValueError(
-                    f"hyperparameter '{name}' has no declared default to fill"
-                )
-            out[name] = p.default
-        return out
-
-
-def to_tune(space: Space) -> dict[str, Any]:
-    """Convert the space to Ray Tune search-space objects (design D2).
-
-    ``int`` uses ``tune.randint`` with the upper bound adjusted by +1 because
-    Ray's ``randint`` excludes its upper bound, while our bounds are inclusive.
+    Checks the step grid as well as the bounds: a value between the bounds
+    that is not on the grid (e.g. 2 for ``IntDistribution(1, 9, step=2)``)
+    cannot be sampled and counts as outside.
     """
-    from ray import tune
+    if isinstance(d, CategoricalDistribution):
+        return value in d.choices
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, float) and math.isnan(value):
+        return False
+    if isinstance(d, IntDistribution) and not float(value).is_integer():
+        return False
+    if not d.low <= value <= d.high:
+        return False
+    step = getattr(d, "step", None)
+    if step:
+        ratio = (value - d.low) / step
+        if abs(ratio - round(ratio)) > 1e-9:
+            return False
+    return True
 
-    spec: dict[str, Any] = {}
-    for p in space:
-        if p.kind == "float":
-            spec[p.name] = tune.uniform(p.low, p.high)  # type: ignore[arg-type]
-        elif p.kind == "logfloat":
-            spec[p.name] = tune.loguniform(p.low, p.high)  # type: ignore[arg-type]
-        elif p.kind == "int":
-            spec[p.name] = tune.randint(p.low, p.high + 1)  # type: ignore[operator]
-        elif p.kind == "categorical":
-            spec[p.name] = tune.choice(list(p.choices))  # type: ignore[arg-type]
-    return spec
+
+def serialize_distributions(
+    param_distributions: dict[str, BaseDistribution],
+    param_defaults: dict[str, Any] | None = None,
+) -> str:
+    """Canonical JSON of the space, for fingerprints and provenance tags."""
+    payload = {
+        "distributions": {
+            name: json.loads(distribution_to_json(d))
+            for name, d in param_distributions.items()
+        },
+        "defaults": dict(param_defaults or {}),
+    }
+    return _canonical_json(payload)
+
+
+def parse_space_definition(definition_json: str) -> dict[str, BaseDistribution]:
+    """Read a recorded ``space_definition`` tag back into distributions.
+
+    Parent sessions recorded before this API stored a list of ``Param``
+    dicts; those are converted (their bare names usually will not match
+    pipeline names, so warm sessions naming them fall back to fresh).
+    """
+    obj = json.loads(definition_json)
+    if isinstance(obj, list):
+        return legacy_space_to_distributions(obj)
+    return {
+        name: json_to_distribution(json.dumps(d))
+        for name, d in obj.get("distributions", {}).items()
+    }
+
+
+def legacy_space_to_distributions(dicts: list[dict[str, Any]]) -> dict[str, BaseDistribution]:
+    """Convert old ``Param`` dicts (name/kind/low/high/choices) to distributions."""
+    out: dict[str, BaseDistribution] = {}
+    for d in dicts:
+        kind = d["kind"]
+        if kind == "float":
+            out[d["name"]] = FloatDistribution(low=d["low"], high=d["high"])
+        elif kind == "logfloat":
+            out[d["name"]] = FloatDistribution(low=d["low"], high=d["high"], log=True)
+        elif kind == "int":
+            out[d["name"]] = IntDistribution(low=d["low"], high=d["high"])
+        elif kind == "categorical":
+            out[d["name"]] = CategoricalDistribution(choices=list(d["choices"]))
+        else:
+            raise ValueError(f"unknown legacy param kind '{kind}'")
+    return out
+
+
+def validate_distributions(
+    estimator: Any,
+    param_distributions: dict[str, BaseDistribution],
+    param_defaults: dict[str, Any] | None,
+    mode: str,
+) -> None:
+    """Fit-time space validation (design D5).
+
+    Fresh and warm: every name must be a deep parameter of the estimator and
+    every declared default must lie inside its distribution. Greedy: the
+    definitions only need to serialize for provenance.
+    """
+    if mode == "greedy":
+        serialize_distributions(param_distributions, param_defaults)
+        return
+    valid_names = set(clone(estimator).get_params(deep=True))
+    for name in param_distributions:
+        if name not in valid_names:
+            raise ValueError(
+                f"unknown hyperparameter name '{name}': not a parameter of the "
+                "estimator (use nested names like 'step__param')"
+            )
+    for name, default in (param_defaults or {}).items():
+        d = param_distributions.get(name)
+        if d is None:
+            raise ValueError(
+                f"declared default for '{name}', which is not in the search space"
+            )
+        if not _contains(d, default):
+            raise ValueError(
+                f"hyperparameter '{name}': declared default {default!r} is "
+                "outside its distribution"
+            )
+
+
+def fingerprint(
+    param_distributions: dict[str, BaseDistribution],
+    param_defaults: dict[str, Any] | None = None,
+) -> str:
+    """SHA-256 of the canonical space JSON; independent of mapping order."""
+    return hashlib.sha256(
+        serialize_distributions(param_distributions, param_defaults).encode("utf-8")
+    ).hexdigest()
+
+
+def config_offender(
+    distributions: dict[str, BaseDistribution], config: dict[str, Any]
+) -> str | None:
+    """Name of the first hyperparameter whose value falls outside the space."""
+    for name, d in distributions.items():
+        if name not in config:
+            return name
+        if not _contains(d, config[name]):
+            return name
+    return None
+
+
+def fill_defaults(
+    config: dict[str, Any],
+    names: list[str],
+    defaults: dict[str, Any],
+) -> dict[str, Any]:
+    """Return a copy of ``config`` with declared defaults filled for ``names``."""
+    out = dict(config)
+    for name in names:
+        if name not in defaults:
+            raise ValueError(
+                f"hyperparameter '{name}' has no declared default to fill"
+            )
+        out[name] = defaults[name]
+    return out
 
 
 @dataclass
 class SpaceDiff:
-    """Difference between an old and a new space (design D2 ``compare``).
+    """Difference between an old and a new space (design D5 ``compare``).
 
-    Type-changed names are folded into both ``removed`` and ``added``.
+    Type-changed names (class, ``log`` or ``step`` changed) are folded into
+    both ``removed`` and ``added``.
     """
 
     removed: list[str]
@@ -236,11 +210,14 @@ class SpaceDiff:
     type_changed: list[str]
 
 
-def compare(old: Space, new: Space) -> SpaceDiff:
-    old_names = set(old.names)
-    new_names = set(new.names)
+def compare(
+    old: dict[str, BaseDistribution], new: dict[str, BaseDistribution]
+) -> SpaceDiff:
+    old_names = set(old)
+    new_names = set(new)
     type_changed = sorted(
-        n for n in old_names & new_names if old[n].kind != new[n].kind
+        n for n in old_names & new_names
+        if distribution_kind(old[n]) != distribution_kind(new[n])
     )
     removed = sorted((old_names - new_names) | set(type_changed))
     added = sorted((new_names - old_names) | set(type_changed))
@@ -266,16 +243,24 @@ class CompatResult:
         )
 
 
-def check_compatibility(parent: Space, current: Space, policy: str) -> CompatResult:
-    """Check one parent space against the current space (spec: search-space-compatibility).
+def check_compatibility(
+    parent: dict[str, BaseDistribution],
+    current: dict[str, BaseDistribution],
+    current_defaults: dict[str, Any] | None,
+    policy: str,
+) -> CompatResult:
+    """Check one parent space against the current space.
 
     - removed or type-changed hyperparameters force a fresh start;
     - added hyperparameters follow ``policy``: ``fresh`` forces a fresh start,
       ``defaults`` fills declared defaults into seeds (forcing fresh if any
       added hyperparameter lacks a default).
     """
-    if policy not in ("fresh", "defaults"):
-        raise ValueError(f"unknown compatibility policy '{policy}' (use fresh or defaults)")
+    if policy not in POLICIES:
+        raise ValueError(
+            f"unknown compatibility policy '{policy}' (use fresh or defaults)"
+        )
+    current_defaults = current_defaults or {}
     diff = compare(parent, current)
     if diff.type_changed:
         names = ", ".join(diff.type_changed)
@@ -298,12 +283,11 @@ def check_compatibility(parent: Space, current: Space, policy: str) -> CompatRes
             )
         defaults: dict[str, Any] = {}
         for name in diff.added:
-            p = current[name]
-            if p.default is _MISSING:
+            if name not in current_defaults:
                 return CompatResult(
                     force_fresh=True,
                     reason=f"added hyperparameter '{name}' has no declared default",
                 )
-            defaults[name] = p.default
+            defaults[name] = current_defaults[name]
         return CompatResult(force_fresh=False, added_defaults=defaults)
     return CompatResult(force_fresh=False)
