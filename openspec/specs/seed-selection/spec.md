@@ -25,7 +25,7 @@ Only trials that completed in a parent session SHALL be candidates. Pruned and f
 - **THEN** only the 20 completed trials are candidates
 
 ### Requirement: Within-run percentile score
-Within each parent session, candidates SHALL be ranked by that session's validation metric in its configured direction. Each candidate SHALL get a percentile score of `(count - rank + 1) / count`, where `count` is the number of candidates in that session and rank 1 is the best. Tied candidates SHALL share the better rank.
+Within each parent session, candidates SHALL be ranked by that session's recorded validation score in that session's recorded direction. Sessions recorded by the search estimator SHALL record the direction as greater-is-better; sessions recorded before it keep their recorded direction. Each candidate SHALL get a percentile score of `(count - rank + 1) / count`, where `count` is the number of candidates in that session and rank 1 is the best. Tied candidates SHALL share the better rank.
 
 #### Scenario: Percentiles in one run
 - **WHEN** a parent session has 4 candidates with distinct scores
@@ -34,6 +34,10 @@ Within each parent session, candidates SHALL be ranked by that session's validat
 #### Scenario: Single candidate
 - **WHEN** a parent session has exactly one candidate
 - **THEN** that candidate's percentile score is 1.0
+
+#### Scenario: Legacy parent with a minimized metric
+- **WHEN** a parent session recorded before the search estimator minimized RMSE
+- **THEN** its candidate with the lowest RMSE gets percentile score 1.0
 
 ### Requirement: Age discount
 Each named parent session SHALL get an age by its start time among the named sessions: 0 for the most recent, then 1, 2 and so on. A candidate's effective score SHALL be its percentile score multiplied by `gamma ^ age`, where `gamma` is a user-set discount factor. A `gamma` outside the range `(0, 1]` SHALL be rejected.
