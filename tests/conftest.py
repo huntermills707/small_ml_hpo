@@ -1,59 +1,63 @@
-"""Shared test fixtures: a tiny learnable tabular dataset."""
+"""Shared test fixtures: a tiny learnable tabular dataset and search setup."""
 
 import numpy as np
 import pandas as pd
 import pytest
+from lightgbm import LGBMRegressor
+from optuna.distributions import FloatDistribution, IntDistribution
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
-from hpo_template.config import MetricConfig, UserConfig
-from hpo_template.data import SplitConfig, prepare_snapshot
-from hpo_template.space import Param, Space
 
-
-def make_tiny_frame(seed: int = 42) -> pd.DataFrame:
+def make_tiny_frame(seed: int = 42, n_months: int = 10, rows_per_month: int = 50) -> pd.DataFrame:
     """Ten months, 50 rows each; y is a noisy linear signal of two features."""
     rng = np.random.default_rng(seed)
     rows = []
-    for month in range(1, 11):
-        x1 = rng.normal(size=50)
-        x2 = rng.normal(size=50)
-        y = 2.0 * x1 + 1.0 * x2 + 0.5 * month + rng.normal(scale=0.1, size=50)
+    for month in range(1, n_months + 1):
+        x1 = rng.normal(size=rows_per_month)
+        x2 = rng.normal(size=rows_per_month)
+        y = 2.0 * x1 + 1.0 * x2 + 0.5 * month + rng.normal(scale=0.1, size=rows_per_month)
         rows.append(pd.DataFrame({"month": month, "x1": x1, "x2": x2, "y": y}))
     return pd.concat(rows, ignore_index=True)
 
 
+def make_tiny_xy(seed: int = 42, n_months: int = 8):
+    """Train-frame features/target split off the tiny frame's early months."""
+    df = make_tiny_frame(seed=seed, n_months=n_months)
+    X = df[["x1", "x2"]]
+    y = df["y"]
+    return X, y
+
+
 @pytest.fixture(scope="session")
-def tiny_space() -> Space:
-    return Space([
-        Param("learning_rate", "logfloat", low=0.01, high=0.3, default=0.05),
-        Param("num_leaves", "int", low=2, high=64, default=16),
-        Param("reg_alpha", "logfloat", low=1e-8, high=10.0, default=1e-3),
+def tiny_estimator() -> Pipeline:
+    return Pipeline([
+        ("scale", StandardScaler()),
+        ("model", LGBMRegressor(n_estimators=30, verbosity=-1)),
     ])
 
 
 @pytest.fixture(scope="session")
-def tiny_prepared():
-    return prepare_snapshot(
-        make_tiny_frame(),
-        SplitConfig(val_window=1, test_window=1),
-        time_col="month",
-        target_col="y",
-    )
+def tiny_distributions() -> dict:
+    return {
+        "model__learning_rate": FloatDistribution(low=0.01, high=0.3, log=True),
+        "model__num_leaves": IntDistribution(low=2, high=64),
+        "model__reg_alpha": FloatDistribution(low=1e-8, high=10.0, log=True),
+    }
 
 
 @pytest.fixture(scope="session")
-def tiny_user_config(tiny_space, tiny_prepared) -> UserConfig:
-    return UserConfig(
-        loader=lambda: make_tiny_frame(),
-        space=tiny_space,
-        fixed_params={"objective": "regression", "metric": "rmse", "verbosity": -1},
-        metric=MetricConfig(name="rmse", direction="minimize"),
-        time_col="month",
-        target_col="y",
-        split=SplitConfig(val_window=1, test_window=1),
-        num_boost_round=30,
-        early_stopping_rounds=8,
-    )
+def tiny_defaults() -> dict:
+    return {
+        "model__learning_rate": 0.05,
+        "model__num_leaves": 16,
+        "model__reg_alpha": 1e-3,
+    }
 
 
-def good_seed(lr: float = 0.05, leaves: int = 8, alpha: float = 1e-3) -> dict:
-    return {"learning_rate": lr, "num_leaves": leaves, "reg_alpha": alpha}
+def good_config(lr: float = 0.05, leaves: int = 8, alpha: float = 1e-3) -> dict:
+    return {
+        "model__learning_rate": lr,
+        "model__num_leaves": leaves,
+        "model__reg_alpha": alpha,
+    }

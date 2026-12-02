@@ -1,12 +1,15 @@
 """Builds the Ray Tune Tuner for each mode (searcher, scheduler).
 
-Design D3: one Optuna searcher for fresh and warm. Enqueued seed trials count
-toward TPE's random-startup threshold, so ``n_startup_trials = len(seeds) + m``
-yields seeds first, then ``m`` random trials, then TPE. ``constant_liar`` keeps
-TPE useful under concurrency.
+Design D3: one Optuna searcher for fresh and warm, taking the Optuna
+distributions directly. Enqueued seed trials count toward TPE's
+random-startup threshold, so ``startup_proposals = len(seeds) + m`` yields
+seeds first, then ``m`` random trials, then TPE. ``constant_liar`` keeps TPE
+useful under concurrency. The tune metric is ``"score"`` with ``mode="max"``
+because scikit-learn scorers are greater-is-better.
 
 Design D4: greedy uses a fixed list and FIFO scheduling — exactly the seeds,
-nothing else, never pruned.
+nothing else, never pruned. ASHA runs only when pruning is enabled and the
+session is not greedy; ``max_iter`` is ASHA's step budget (``max_t``).
 
 Ray 2.60 note: do not read trial outcomes from ``Result.metrics`` (the
 in-memory ``trial.last_result``): when ASHA stops a trial via ``SystemExit``
@@ -22,19 +25,21 @@ import dataclasses
 from dataclasses import dataclass, field
 from typing import Any
 
-from ray import tune
+from optuna.distributions import BaseDistribution
 from optuna.samplers import TPESampler
+from ray import tune
+from ray.tune.search import Searcher
 
-from hpo_template import config as config_mod
-from hpo_template.config import SessionSettings, UserConfig
-from hpo_template.data import PreparedData
 from hpo_template.seeds import Candidate
-from hpo_template.space import Space, to_tune
-from hpo_template.trainable import lightgbm_trial
+from hpo_template.trainable import run_trial
 
 OUTCOME_COMPLETED = "completed"
 OUTCOME_PRUNED = "pruned"
 OUTCOME_FAILED = "failed"
+
+DEFAULT_GRACE_PERIOD = 10
+DEFAULT_REDUCTION_FACTOR = 3
+DEFAULT_MAX_CONCURRENT = 4
 
 
 @dataclass
@@ -52,48 +57,75 @@ class TrialRecord:
         return self.results[-1] if self.results else {}
 
     @property
-    def training_iteration(self) -> int:
-        # The trainable's final report is an extra report call, which Ray
-        # counts as one more training_iteration; the explicit boosting_rounds
-        # field carries the true round count. Pruned trials have no final
-        # report (the session is torn down), so fall back to the counter.
-        for result in reversed(self.results):
-            if "boosting_rounds" in result:
-                return int(result["boosting_rounds"])
-        for result in reversed(self.results):
-            if "training_iteration" in result:
-                return int(result["training_iteration"])
-        return 0
+    def steps(self) -> int | None:
+        """Steps trained, for stepwise trials; None for single-fit trials.
 
-    @property
-    def best_iteration(self) -> int | None:
-        """LightGBM's best round (early-stopping bookkeeping), if reported."""
+        The trainable's final report is an extra report call, which Ray
+        counts as one more training_iteration; the explicit ``steps`` field
+        carries the true step count. Pruned trials have no final report (the
+        session is torn down), but their per-step reports carry ``steps``.
+        """
         for result in reversed(self.results):
-            if "best_iteration" in result:
-                return int(result["best_iteration"])
+            if "steps" in result:
+                return int(result["steps"])
         return None
 
-    def metric_value(self, metric_name: str) -> float | None:
+    @property
+    def best_step(self) -> int | None:
+        """Best validation step (early-stopping bookkeeping), if reported."""
+        for result in reversed(self.results):
+            if "best_step" in result:
+                return int(result["best_step"])
+        return None
+
+    @property
+    def split_scores(self) -> list[float]:
+        for result in reversed(self.results):
+            if "split_scores" in result:
+                return [float(s) for s in result["split_scores"]]
+        value = self.metric_value("score")
+        return [] if value is None else [value]
+
+    @property
+    def split_train_scores(self) -> list[float]:
+        for result in reversed(self.results):
+            if "split_train_scores" in result:
+                return [float(s) for s in result["split_train_scores"]]
+        return []
+
+    def metric_value(self, metric_name: str = "score") -> float | None:
         for result in reversed(self.results):
             if metric_name in result:
                 return float(result[metric_name])
         return None
 
-    def outcome(self, num_boost_round: int) -> str:
+    def outcome(self, max_iter: int) -> str:
         """completed / pruned / failed, classified from the recorded stream.
 
-        A landed final report carries an explicit outcome; otherwise an errored
-        trial failed, and a trial that stopped short of the full budget was
-        pruned by ASHA (its final report was swallowed by the torn-down
-        session — see trainable.py).
+        A landed final report carries an explicit outcome; otherwise an
+        errored trial failed, and a trial that stopped short of the full
+        step budget was pruned by ASHA (its final report was swallowed by
+        the torn-down session — see trainable.py). A stepwise trial whose
+        best step never advanced past 0 never produced a usable score, so
+        it is failed however far it ran.
         """
         for result in reversed(self.results):
-            if result.get("outcome") in (OUTCOME_COMPLETED, OUTCOME_PRUNED):
+            if result.get("outcome") in (
+                OUTCOME_COMPLETED, OUTCOME_PRUNED, OUTCOME_FAILED
+            ):
                 return result["outcome"]
         if self.error:
             return OUTCOME_FAILED
-        iteration = self.training_iteration
-        return OUTCOME_COMPLETED if iteration >= num_boost_round else OUTCOME_PRUNED
+        if self.best_step == 0 and any(
+            "best_step" in r for r in self.results
+        ):
+            return OUTCOME_FAILED
+        steps = self.steps
+        return (
+            OUTCOME_COMPLETED
+            if steps is not None and steps >= max_iter
+            else OUTCOME_PRUNED
+        )
 
 
 class TrialRecorder(tune.Callback):
@@ -168,9 +200,7 @@ class _StartupTPESampler(TPESampler):
 
 
 def build_searcher(
-    space: Space,
-    metric: str,
-    mode: str,
+    distributions: dict[str, BaseDistribution],
     seeds: list[Candidate],
     m: int,
     seed: int,
@@ -184,9 +214,9 @@ def build_searcher(
     from ray.tune.search.optuna import OptunaSearch
 
     return OptunaSearch(
-        space=to_tune(space),
-        metric=metric,
-        mode=mode,
+        space=dict(distributions),
+        metric="score",
+        mode="max",
         points_to_evaluate=[dict(c.config) for c in seeds],
         sampler=_StartupTPESampler(
             startup_proposals=len(seeds) + m,
@@ -197,27 +227,52 @@ def build_searcher(
 
 
 def build_scheduler(
-    mode: str,
-    num_boost_round: int,
-    grace_period: int = config_mod.DEFAULT_GRACE_PERIOD,
-    reduction_factor: int = config_mod.DEFAULT_REDUCTION_FACTOR,
+    mode_run: str,
+    enable_pruning: bool,
+    max_iter: int,
+    grace_period: int = DEFAULT_GRACE_PERIOD,
+    reduction_factor: int = DEFAULT_REDUCTION_FACTOR,
 ):
-    """ASHA for fresh/warm; FIFO (never prunes) for greedy."""
+    """ASHA when pruning is enabled outside greedy; FIFO otherwise."""
     from ray.tune.schedulers import ASHAScheduler, FIFOScheduler
 
-    if mode == "greedy":
+    if not enable_pruning or mode_run == "greedy":
         return FIFOScheduler()
     return ASHAScheduler(
         time_attr="training_iteration",
-        max_t=num_boost_round,
+        max_t=max_iter,
         grace_period=grace_period,
         reduction_factor=reduction_factor,
     )
 
 
-def _with_recorder(run_config: Any | None, recorder: TrialRecorder) -> Any:
-    from ray import tune
+class FixedConfigsSearcher(Searcher):
+    """Proposes exactly the given configs, in order (greedy, design D4).
 
+    Ray's variant generator would sample values for space keys a verbatim
+    config does not set, and rejects config keys the space does not have;
+    greedy configs are retrained exactly as recorded, so neither is
+    acceptable. This minimal searcher sidesteps both.
+    """
+
+    def __init__(self, configs: list[dict[str, Any]]):
+        super().__init__()
+        self._configs = [dict(c) for c in configs]
+        self._next = 0
+
+    def suggest(self, trial_id: Any = None):
+        if self._next >= len(self._configs):
+            return Searcher.FINISHED
+        config = self._configs[self._next]
+        self._next += 1
+        return dict(config)
+
+    def on_trial_complete(self, trial_id: str, result: Any = None,
+                          error: bool = False, **kwargs: Any) -> None:
+        pass  # a fixed list has nothing to update
+
+
+def _with_recorder(run_config: Any | None, recorder: TrialRecorder) -> Any:
     callbacks = list((run_config.callbacks if run_config else None) or []) + [recorder]
     if run_config is None:
         return tune.RunConfig(verbose=0, callbacks=callbacks)
@@ -225,62 +280,83 @@ def _with_recorder(run_config: Any | None, recorder: TrialRecorder) -> Any:
 
 
 def run_tuning(
-    mode: str,
-    user_cfg: UserConfig,
-    prepared: PreparedData,
-    settings: SessionSettings,
+    *,
+    mode_run: str,
+    estimator: Any,
+    param_distributions: dict[str, BaseDistribution],
+    X: Any,
+    y: Any,
+    folds: list,
+    scorer: Any,
+    n_trials: int,
     seeds: list[Candidate],
-    max_concurrent: int = config_mod.DEFAULT_MAX_CONCURRENT,
-    grace_period: int = config_mod.DEFAULT_GRACE_PERIOD,
-    reduction_factor: int = config_mod.DEFAULT_REDUCTION_FACTOR,
+    n_startup_trials: int,
+    sampler_seed: int,
+    enable_pruning: bool,
+    max_iter: int,
+    grace_period: int = DEFAULT_GRACE_PERIOD,
+    reduction_factor: int = DEFAULT_REDUCTION_FACTOR,
+    max_concurrent_trials: int = DEFAULT_MAX_CONCURRENT,
+    resources_per_trial: dict | None = None,
+    return_train_score: bool = False,
+    error_score: Any = None,
     run_config: Any | None = None,
 ) -> tuple[Any, TrialRecorder]:
     """Build and run the Tuner for one session.
 
     Returns ``(result_grid, recorder)``; prefer the recorder's TrialRecords
-    over the grid for configs, metrics, training lengths and outcomes.
+    over the grid for configs, scores, training lengths and outcomes.
     """
-    from ray import tune
     from ray.tune.search import ConcurrencyLimiter
-    from ray.tune.search.basic_variant import BasicVariantGenerator
+
+    import numpy as np
 
     recorder = TrialRecorder()
     run_config = _with_recorder(run_config, recorder)
+    if error_score == "raise":
+        # A failing trial must stop the session quickly; Ray 2.60 defines
+        # fail_fast on FailureConfig, and (see below) does not re-raise the
+        # trial's exception, so the recorder is checked after the run too.
+        from ray.tune import FailureConfig
+
+        failure_config = run_config.failure_config or FailureConfig()
+        run_config = dataclasses.replace(
+            run_config,
+            failure_config=dataclasses.replace(failure_config, fail_fast=True),
+        )
 
     trainable = tune.with_parameters(
-        lightgbm_trial,
-        data=prepared,
-        fixed_params=user_cfg.fixed_params,
-        metric_name=user_cfg.metric.name,
-        direction=user_cfg.metric.direction,
-        num_boost_round=user_cfg.num_boost_round,
-        early_stopping_rounds=user_cfg.early_stopping_rounds,
-        seed=settings.seed,
+        run_trial,
+        estimator=estimator,
+        X=X,
+        y=y,
+        folds=folds,
+        scorer=scorer,
+        max_iter=max_iter,
+        stepwise=enable_pruning,
+        return_train_score=return_train_score,
+        error_score=np.nan if error_score is None else error_score,
     )
+    if resources_per_trial:
+        trainable = tune.with_resources(trainable, resources_per_trial)
 
-    if mode == "greedy":
+    if mode_run == "greedy":
         # Exactly the seed configs, FIFO, no pruning (design D4).
-        search_alg = BasicVariantGenerator(
-            points_to_evaluate=[dict(c.config) for c in seeds],
-            max_concurrent=max_concurrent,
+        search_alg = ConcurrencyLimiter(
+            FixedConfigsSearcher([dict(c.config) for c in seeds]),
+            max_concurrent=max_concurrent_trials,
         )
         num_samples = len(seeds)
-        param_space = to_tune(user_cfg.space)
+        param_space: dict | None = {}
     else:
-        # OptunaSearch carries the converted space itself; Ray 2.60 rejects
-        # an unresolved Tuner param_space alongside a searcher-owned space.
+        # OptunaSearch carries the space itself; Ray 2.60 rejects an
+        # unresolved Tuner param_space alongside a searcher-owned space.
         search_alg = ConcurrencyLimiter(
-            build_searcher(
-                user_cfg.space,
-                user_cfg.metric.name,
-                user_cfg.metric.mode,
-                seeds,
-                settings.m,
-                settings.seed,
-            ),
-            max_concurrent=max_concurrent,
+            build_searcher(param_distributions, seeds, n_startup_trials,
+                           sampler_seed),
+            max_concurrent=max_concurrent_trials,
         )
-        num_samples = settings.budget
+        num_samples = n_trials
         param_space = None
 
     tuner = tune.Tuner(
@@ -288,12 +364,21 @@ def run_tuning(
         param_space=param_space,
         tune_config=tune.TuneConfig(
             search_alg=search_alg,
-            scheduler=build_scheduler(mode, user_cfg.num_boost_round,
+            scheduler=build_scheduler(mode_run, enable_pruning, max_iter,
                                       grace_period, reduction_factor),
             num_samples=num_samples,
-            metric=user_cfg.metric.name,
-            mode=user_cfg.metric.mode,
+            metric="score",
+            mode="max",
         ),
         run_config=run_config,
     )
-    return tuner.fit(), recorder
+    grid = tuner.fit()
+    if error_score == "raise" and any(r.error for r in recorder.records):
+        # Ray captures the trial's exception and does not re-raise it, even
+        # with fail_fast; surface it as a session failure here, before any
+        # best-trial selection happens in the caller.
+        failed = [r.trial_id for r in recorder.records if r.error]
+        raise RuntimeError(
+            f"trial(s) {', '.join(failed)} failed with error_score='raise'"
+        )
+    return grid, recorder

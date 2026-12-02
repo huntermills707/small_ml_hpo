@@ -10,15 +10,22 @@ the top ``n``.
 from __future__ import annotations
 
 import json
+import warnings
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from hpo_template.space import Space
+from optuna.distributions import BaseDistribution
+
+from hpo_template.space import config_offender
 
 OUTCOME_COMPLETED = "completed"
 OUTCOME_PRUNED = "pruned"
 OUTCOME_FAILED = "failed"
+
+
+class SeedDroppedWarning(UserWarning):
+    """A candidate seed was dropped by the current-space check (warm mode)."""
 
 
 @dataclass
@@ -32,8 +39,9 @@ class TrialRow:
     outcome: str
     data_version: str | None = None
     provenance: dict[str, Any] | None = None
-    # LightGBM's best round for completed trials (design D8); None otherwise.
-    best_iteration: int | None = None
+    # Best validation step for completed stepwise trials (design D8); None
+    # otherwise.
+    best_step: int | None = None
     # The Ray trial ID, so a row can be matched to its child run.
     ray_trial_id: str | None = None
 
@@ -130,10 +138,16 @@ def select_seeds(
     sessions: list[tuple[SessionMeta, list[TrialRow]]],
     n: int,
     gamma: float,
-    space: Space,
+    distributions: dict[str, BaseDistribution] | None,
     defaults_by_session: dict[str, dict[str, Any]] | None = None,
 ) -> SeedSelection:
-    """Select the top-``n`` seed configs (design D10 order of operations)."""
+    """Select the top-``n`` seed configs (design D10 order of operations).
+
+    ``distributions=None`` bypasses the search-space filter (greedy sessions
+    retrain the selected configs verbatim, so nothing is filtered here).
+    Each filtered-out candidate is recorded as a drop and reported as a
+    :class:`SeedDroppedWarning`.
+    """
     _validate(gamma, n)
     ages = _ages(sessions)
     defaults_by_session = defaults_by_session or {}
@@ -185,12 +199,16 @@ def select_seeds(
             ):
                 best[key] = c
 
-    # 5. search-space filter (before the cut), recording each drop.
+    # 5. search-space filter (before the cut), recording each drop and
+    # warning the user (spec: out-of-space seeds are dropped, warm mode).
     drops: list[SeedDrop] = []
     kept: list[Candidate] = []
     for key in order:
         c = best[key]
-        offender = space.config_offender(c.config)
+        offender = (
+            None if distributions is None
+            else config_offender(distributions, c.config)
+        )
         if offender is not None:
             drops.append(
                 SeedDrop(
@@ -199,6 +217,13 @@ def select_seeds(
                     config=c.config,
                     hyperparameter=offender,
                 )
+            )
+            warnings.warn(
+                f"seed from parent session {c.session_id} "
+                f"(trial {c.trial_id}) dropped: hyperparameter '{offender}' "
+                "is outside the current search space",
+                SeedDroppedWarning,
+                stacklevel=2,
             )
             continue
         kept.append(c)

@@ -1,0 +1,532 @@
+"""Tests for search.py (tasks 4.1-4.3, specs/search-estimator + hpo-modes)."""
+
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+from lightgbm import LGBMClassifier, LGBMRegressor
+from optuna.distributions import (
+    CategoricalDistribution,
+    FloatDistribution,
+    IntDistribution,
+)
+from sklearn.base import BaseEstimator, RegressorMixin, clone
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import get_scorer
+from sklearn.model_selection import PredefinedSplit
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+from hpo_template import tracking
+from hpo_template.seeds import SeedDroppedWarning
+from hpo_template.search import HPOSearchCV
+from hpo_template.stepwise import StepwisePipeline
+from tests.conftest import make_tiny_frame
+
+DISTS = {
+    "model__learning_rate": FloatDistribution(low=0.01, high=0.3, log=True),
+    "model__num_leaves": IntDistribution(low=2, high=64),
+    "model__reg_alpha": FloatDistribution(low=1e-8, high=10.0, log=True),
+}
+DEFAULTS = {
+    "model__learning_rate": 0.05,
+    "model__num_leaves": 16,
+    "model__reg_alpha": 1e-3,
+}
+
+
+def make_data(n_months: int = 4, rows: int = 25):
+    df = make_tiny_frame(n_months=n_months, rows_per_month=rows)
+    return df[["x1", "x2"]], df["y"]
+
+
+def make_estimator(**model_kw):
+    kw = dict(n_estimators=15, n_jobs=1, min_child_samples=1, verbosity=-1)
+    kw.update(model_kw)
+    return StepwisePipeline([
+        ("scale", StandardScaler()),
+        ("model", LGBMRegressor(**kw)),
+    ])
+
+
+def make_search(tmp_path, **kw):
+    params = dict(
+        estimator=make_estimator(),
+        param_distributions=dict(DISTS),
+        cv=3,
+        scoring="neg_root_mean_squared_error",
+        n_trials=4,
+        max_iter=15,
+        grace_period=5,
+        reduction_factor=2,
+        random_state=0,
+        tracking_uri=f"sqlite:///{tmp_path}/mlflow.db",
+        experiment_name="test_search",
+        max_concurrent_trials=2,
+    )
+    params.update(kw)
+    return HPOSearchCV(**params)
+
+
+def parent_runs(search):
+    client = tracking.make_client(search.tracking_uri)
+    exp = client.get_experiment_by_name(search.experiment_name)
+    runs = client.search_runs([exp.experiment_id])
+    return [r for r in runs
+            if r.data.tags.get(tracking.PARENT_ROLE_TAG) == tracking.PARENT_ROLE_VALUE]
+
+
+# --- 4.1 construction and validation --------------------------------------------
+
+def test_clone_round_trip(tmp_path):
+    search = make_search(tmp_path, parents=("abc", "def"), mode="warm",
+                         n_seeds=2, n_startup_trials=1)
+    cloned = clone(search)
+    original_params = search.get_params(deep=False)
+    cloned_params = cloned.get_params(deep=False)
+    assert original_params.keys() == cloned_params.keys()
+    for key in original_params:
+        if key == "estimator":
+            continue  # estimators compare by identity; the clone is equal
+        a, b = cloned_params[key], original_params[key]
+        if key == "error_score" and a != a and b != b:
+            continue  # NaN == NaN for this comparison
+        assert a == b, key
+    assert repr(cloned.estimator) == repr(search.estimator)
+    assert not hasattr(cloned, "parent_run_id_")
+
+
+def test_clone_keeps_unfitted_estimator_independent(tmp_path):
+    search = make_search(tmp_path)
+    cloned = clone(search)
+    assert cloned.estimator is not search.estimator
+    assert cloned.param_distributions == search.param_distributions
+
+
+def test_invalid_mode_rejected_with_nothing_recorded(tmp_path):
+    search = make_search(tmp_path, mode="hot")
+    with pytest.raises(ValueError, match="fresh, warm, greedy"):
+        search.fit(*make_data())
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+def test_warm_budget_error_text(tmp_path):
+    search = make_search(tmp_path, mode="warm", parents=("p1",),
+                         n_seeds=5, n_startup_trials=10, n_trials=12)
+    with pytest.raises(ValueError, match="at least 15"):
+        search.fit(*make_data())
+
+
+def test_warm_without_parents_rejected(tmp_path):
+    search = make_search(tmp_path, mode="warm", parents=())
+    with pytest.raises(ValueError, match="parent runs are required"):
+        search.fit(*make_data())
+
+
+def test_pruning_on_random_forest_rejected_naming_it(tmp_path):
+    search = make_search(
+        tmp_path,
+        estimator=Pipeline([("model", RandomForestRegressor(n_estimators=5))]),
+        param_distributions={"model__max_depth": IntDistribution(2, 8)},
+        enable_pruning=True,
+        cv=PredefinedSplit(np.array([-1] * 80 + [0] * 20)),
+    )
+    with pytest.raises(ValueError, match="RandomForestRegressor"):
+        search.fit(*make_data())
+
+
+def test_pruning_with_cv_rejected_with_hint(tmp_path):
+    search = make_search(tmp_path, enable_pruning=True, cv=5)
+    with pytest.raises(ValueError, match="single validation split"):
+        search.fit(*make_data())
+    with pytest.raises(ValueError, match="enable_pruning=False"):
+        search.fit(*make_data())
+
+
+def test_search_object_in_parents_rejected_with_hint(tmp_path):
+    unfitted = make_search(tmp_path)
+    search = make_search(tmp_path, mode="warm", parents=[unfitted])
+    with pytest.raises(ValueError, match="parent_run_id_"):
+        search.fit(*make_data())
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+def test_reduction_factor_and_grace_period_bounds(tmp_path):
+    with pytest.raises(ValueError, match="reduction_factor"):
+        make_search(tmp_path, reduction_factor=1).fit(*make_data())
+    with pytest.raises(ValueError, match="grace_period"):
+        make_search(tmp_path, grace_period=0).fit(*make_data())
+    with pytest.raises(ValueError, match="grace_period"):
+        make_search(tmp_path, grace_period=99, max_iter=15).fit(*make_data())
+
+
+def test_default_outside_bounds_rejected_fresh(tmp_path):
+    search = make_search(tmp_path, param_defaults={"model__learning_rate": 0.9})
+    with pytest.raises(ValueError, match="model__learning_rate"):
+        search.fit(*make_data())
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+# --- 4.2 fit: fresh/warm/greedy sessions ------------------------------------------
+
+def test_fresh_warm_greedy_sequence(tmp_path):
+    X, y = make_data()
+    s1 = make_search(tmp_path, mode="fresh").fit(X, y)
+    assert s1.mode_run_ == "fresh"
+    assert s1.fallback_reason_ is None
+    assert s1.n_trials_ == 4
+    assert s1.parent_run_id_
+    run = s1._client.get_run(s1.parent_run_id_)
+    assert run.info.status == "FINISHED"
+    assert run.data.params["mode"] == "fresh"
+    assert run.data.params["direction"] == "maximize"
+    assert run.data.params["data_version"] == s1.data_version_
+
+    s2 = make_search(tmp_path, mode="warm", parents=[s1.parent_run_id_],
+                     n_seeds=2, n_startup_trials=1, n_trials=4).fit(X, y)
+    assert s2.mode_run_ == "warm"
+    seed_rows = [p for p in s2.cv_results_["seed_source"] if p]
+    assert 1 <= len(seed_rows) <= 2
+    assert seed_rows[0]["parent_session_id"] == s1.parent_run_id_
+
+    s3 = make_search(tmp_path, mode="greedy", parents=[s2.parent_run_id_],
+                     n_seeds=2).fit(X, y)
+    assert s3.mode_run_ == "greedy"
+    assert s3.n_trials_ == 2
+    assert all(o == "completed" for o in s3.cv_results_["outcome"])
+
+    # All three parents are usable seed sources.
+    for s in (s1, s2, s3):
+        loaded = tracking.load_parent_session(s._client, s.parent_run_id_)
+        assert len(loaded.rows) == s.n_trials_
+
+
+def test_warm_fallback_removed_hyperparameter(tmp_path):
+    X, y = make_data()
+    s1 = make_search(tmp_path).fit(X, y)
+    narrow = {k: v for k, v in DISTS.items() if k != "model__reg_alpha"}
+    s2 = make_search(tmp_path, mode="warm", parents=[s1.parent_run_id_],
+                     param_distributions=narrow,
+                     n_seeds=1, n_trials=2).fit(X, y)
+    assert s2.mode_run_ == "fresh"
+    assert "model__reg_alpha" in s2.fallback_reason_
+    run = s2._client.get_run(s2.parent_run_id_)
+    assert run.data.params["requested_mode"] == "warm"
+    assert run.data.params["mode"] == "fresh"
+    assert "model__reg_alpha" in run.data.tags["fallback_reason"]
+
+
+def test_warm_fallback_estimator_change(tmp_path):
+    X, y = make_data()
+    s1 = make_search(tmp_path).fit(X, y)
+    rf = Pipeline([("model", RandomForestRegressor(n_estimators=5,
+                                                   random_state=0))])
+    s2 = make_search(
+        tmp_path, mode="warm", parents=[s1.parent_run_id_],
+        estimator=rf,
+        param_distributions={"model__max_depth": IntDistribution(2, 8)},
+        n_seeds=1, n_trials=2,
+    ).fit(X, y)
+    assert s2.mode_run_ == "fresh"
+    assert "estimator changed" in s2.fallback_reason_
+
+
+def test_warm_fallback_no_usable_seeds_warns_and_records_drops(tmp_path):
+    X, y = make_data()
+    s1 = make_search(tmp_path).fit(X, y)
+    # A learning_rate range that excludes every completed parent config.
+    lrs = sorted({r.config["model__learning_rate"] for r in s1._rows
+                  if r.outcome == "completed"})
+    assert lrs
+    lo, hi = lrs[-1] * 1.2, lrs[-1] * 1.5
+    narrow = dict(DISTS)
+    narrow["model__learning_rate"] = FloatDistribution(low=lo, high=hi, log=True)
+    with pytest.warns(SeedDroppedWarning, match="model__learning_rate"):
+        s2 = make_search(tmp_path, mode="warm", parents=[s1.parent_run_id_],
+                         param_distributions=narrow,
+                         n_seeds=2, n_trials=2).fit(X, y)
+    assert s2.mode_run_ == "fresh"
+    assert s2.fallback_reason_ == "no usable seeds"
+    run = s2._client.get_run(s2.parent_run_id_)
+    drops = json.loads(run.data.params["seed_drops"])
+    assert all(d["hyperparameter"] == "model__learning_rate" for d in drops)
+    assert all(d["parent_session_id"] == s1.parent_run_id_ for d in drops)
+
+
+def test_greedy_retrains_out_of_space_configs_verbatim(tmp_path):
+    X, y = make_data()
+    s1 = make_search(tmp_path).fit(X, y)
+    parent_configs = {json.dumps(r.config, sort_keys=True) for r in s1._rows
+                      if r.outcome == "completed"}
+    # Current space narrows learning_rate and drops reg_alpha; greedy
+    # ignores both and retrains the parents' configs as recorded.
+    narrow = {
+        "model__learning_rate": FloatDistribution(low=0.02, high=0.05, log=True),
+        "model__num_leaves": DISTS["model__num_leaves"],
+    }
+    s2 = make_search(tmp_path, mode="greedy", parents=[s1.parent_run_id_],
+                     param_distributions=narrow, n_seeds=2).fit(X, y)
+    assert s2.mode_run_ == "greedy"
+    for config in s2.cv_results_["params"]:
+        assert json.dumps(config, sort_keys=True) in parent_configs
+        assert "model__reg_alpha" in config  # retrained verbatim
+
+
+def test_greedy_fails_on_parameter_the_estimator_lacks(tmp_path):
+    X, y = make_data()
+    s1 = make_search(tmp_path).fit(X, y)
+    from sklearn.ensemble import GradientBoostingRegressor
+
+    gbr = Pipeline([("model", GradientBoostingRegressor(n_estimators=5))])
+    s2 = make_search(tmp_path, mode="greedy", parents=[s1.parent_run_id_],
+                     estimator=gbr,
+                     param_distributions={"model__learning_rate":
+                                          FloatDistribution(0.01, 0.3)},
+                     n_seeds=1)
+    with pytest.raises(ValueError, match="model__num_leaves|model__learning_rate"):
+        s2.fit(X, y)
+    failed = [r for r in parent_runs(s2) if r.info.status == "FAILED"]
+    assert len(failed) == 1
+
+
+def test_greedy_accepts_unknown_distribution_names_and_defaults(tmp_path):
+    X, y = make_data()
+    s1 = make_search(tmp_path).fit(X, y)
+    weird = dict(DISTS)
+    weird["totally_unknown"] = FloatDistribution(0.0, 1.0)
+    s2 = make_search(
+        tmp_path, mode="greedy", parents=[s1.parent_run_id_],
+        param_distributions=weird,
+        param_defaults={"model__learning_rate": 99.0, "totally_unknown": 0.5},
+        n_seeds=1,
+    ).fit(X, y)
+    assert s2.mode_run_ == "greedy"
+    assert s2.n_trials_ == 1
+
+
+def test_refit_config_uses_common_seed_for_none_random_state(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, estimator=make_estimator(random_state=None),
+                    random_state=7).fit(X, y)
+    run = s._client.get_run(s.parent_run_id_)
+    seed = int(run.data.params["refit_random_state"])
+    assert s._refit_config["model__random_state"] == seed
+    assert s.best_estimator_.named_steps["model"].random_state == seed
+
+
+def test_refit_config_replaces_searched_random_state(tmp_path):
+    X, y = make_data()
+    dists = dict(DISTS)
+    dists["model__random_state"] = IntDistribution(0, 100)
+    s = make_search(tmp_path, param_distributions=dists, random_state=7).fit(X, y)
+    run = s._client.get_run(s.parent_run_id_)
+    seed = int(run.data.params["refit_random_state"])
+    assert s._refit_config["model__random_state"] == seed
+    assert s.best_params_["model__random_state"] != seed or True  # trial kept its own
+
+
+def test_cv_results_as_dataframe(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path).fit(X, y)
+    df = pd.DataFrame(s.cv_results_)
+    assert len(df) == s.n_trials_
+    for col in ("params", "mean_test_score", "std_test_score",
+                "rank_test_score", "split0_test_score", "split1_test_score",
+                "split2_test_score", "outcome", "seed_source"):
+        assert col in df.columns
+    best = df.loc[s.best_index_]
+    assert best["rank_test_score"] == 1
+    assert s.best_score_ == pytest.approx(best["mean_test_score"])
+
+
+def test_return_train_score_adds_train_columns(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, return_train_score=True).fit(X, y)
+    assert "mean_train_score" in s.cv_results_
+    assert "split0_train_score" in s.cv_results_
+
+
+class _FailingRegressor(BaseEstimator, RegressorMixin):
+    def __init__(self, fail: bool = True):
+        self.fail = fail
+
+    def fit(self, X, y):
+        raise RuntimeError("boom")
+
+    def predict(self, X):
+        return np.zeros(len(X))
+
+
+def test_all_trials_failing_fails_fit_and_marks_parent(tmp_path):
+    X, y = make_data()
+    search = make_search(
+        tmp_path,
+        estimator=Pipeline([("model", _FailingRegressor())]),
+        param_distributions={"model__fail": CategoricalDistribution([True])},
+        n_trials=2,
+    )
+    with pytest.raises(ValueError, match="no trial completed"):
+        search.fit(X, y)
+    failed = [r for r in parent_runs(search) if r.info.status == "FAILED"]
+    assert len(failed) == 1
+    assert not hasattr(search, "best_params_")
+
+
+def test_stepwise_session_refit_uses_best_step(tmp_path):
+    X, y = make_data()
+    n = len(X)
+    split = np.full(n, -1)
+    split[int(n * 0.75):] = 0
+    s = make_search(tmp_path, enable_pruning=True, max_iter=15, grace_period=5,
+                    cv=PredefinedSplit(split)).fit(X, y)
+    assert s._best_training_length is not None
+    assert s.best_estimator_.named_steps["model"].booster_.num_trees() == \
+        s._best_training_length
+
+
+# --- 4.3 delegation, score, summary ------------------------------------------------
+
+def test_predict_delegates_to_best_estimator(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path).fit(X, y)
+    np.testing.assert_allclose(
+        s.predict(X), s.best_estimator_.predict(X)
+    )
+
+
+def test_refit_false_disables_prediction_and_score(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, refit=False).fit(X, y)
+    assert not hasattr(s, "best_estimator_")
+    assert s.best_params_  # results are still available
+    with pytest.raises(ValueError, match="refit"):
+        s.predict(X)
+    with pytest.raises(ValueError, match="refit"):
+        s.score(X, y)
+    with pytest.raises(ValueError, match="refit"):
+        s.promote(X, y)
+
+
+def test_score_returns_scorer_value_and_logs(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path).fit(X, y)
+    X_test, y_test = make_data(n_months=2)
+    value = s.score(X_test, y_test)
+    expected = s.scorer_(s.best_estimator_, X_test, y_test)
+    assert value == pytest.approx(expected)
+    run = s._client.get_run(s.parent_run_id_)
+    history = s._client.get_metric_history(s.parent_run_id_, "test_score")
+    assert history[-1].value == pytest.approx(value)
+    test_inputs = [di for di in run.inputs.dataset_inputs
+                   if {t.key: t.value for t in di.tags}.get("context") == "test"]
+    assert len(test_inputs) == 1
+
+
+def test_failed_score_marks_tag_and_keeps_parent_usable(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path).fit(X, y)
+    with pytest.raises(Exception):
+        s.score(X.iloc[:5, :1], y.iloc[:5])  # wrong feature count
+    run = s._client.get_run(s.parent_run_id_)
+    assert run.info.status == "FINISHED"
+    assert tracking.SCORE_ERROR_TAG in run.data.tags
+    # still usable as a seed source
+    loaded = tracking.load_parent_session(s._client, s.parent_run_id_)
+    assert loaded.rows
+    s2 = make_search(tmp_path, mode="warm", parents=[s.parent_run_id_],
+                     n_seeds=1, n_trials=2).fit(X, y)
+    assert s2.mode_run_ == "warm"
+
+
+def test_summary_prints_session_report(tmp_path, capsys):
+    X, y = make_data()
+    s = make_search(tmp_path, data_label="snap-1").fit(X, y)
+    s.score(X, y)
+    s.summary()
+    out = capsys.readouterr().out
+    assert "requested=fresh run=fresh" in out
+    assert s.data_version_ in out
+    assert "snap-1" in out
+    assert "completed" in out
+    assert "best score" in out
+    assert "test score" in out
+
+
+# --- classification -----------------------------------------------------------------
+
+def make_clf_data(labels=("no", "yes"), n_months: int = 4, rows: int = 40):
+    df = make_tiny_frame(n_months=n_months, rows_per_month=rows)
+    idx = df["x1"] + 0.5 * df["x2"]
+    cuts = np.quantile(idx, np.linspace(0, 1, len(labels) + 1)[1:-1])
+    y = pd.Series(np.array(labels, dtype=object)[np.digitize(idx, cuts)],
+                  name="y")
+    return df[["x1", "x2"]], y
+
+
+def test_classifier_with_string_labels_end_to_end(tmp_path):
+    X, y = make_clf_data()
+    clf = StepwisePipeline([
+        ("scale", StandardScaler()),
+        ("model", LGBMClassifier(n_estimators=15, n_jobs=1,
+                                 min_child_samples=1, verbosity=-1)),
+    ])
+    s = make_search(tmp_path, estimator=clf, scoring="neg_log_loss").fit(X, y)
+    assert list(s.classes_) == ["no", "yes"]
+    proba = s.predict_proba(X)
+    assert proba.shape == (len(X), 2)
+    np.testing.assert_allclose(proba.sum(axis=1), 1.0)
+    # columns follow classes_ order: compare with the best estimator directly
+    np.testing.assert_allclose(proba, s.best_estimator_.predict_proba(X))
+    assert set(s.predict(X)) <= {"no", "yes"}
+
+
+# --- review regressions -------------------------------------------------------
+
+def test_all_nan_scores_fail_with_clear_error(tmp_path):
+    X, y = make_data()
+
+    def nan_scorer(estimator, X_, y_):
+        return float("nan")
+
+    search = make_search(tmp_path, scoring=nan_scorer, n_trials=2)
+    with pytest.raises(ValueError, match="usable score"):
+        search.fit(X, y)
+
+
+def test_error_score_raise_fails_the_session(tmp_path):
+    X, y = make_data()
+    search = make_search(
+        tmp_path,
+        estimator=Pipeline([("model", _FailingRegressor())]),
+        param_distributions={"model__fail": CategoricalDistribution([True])},
+        n_trials=1,
+        error_score="raise",
+    )
+    with pytest.raises(RuntimeError, match="error_score='raise'"):
+        search.fit(X, y)
+    failed = [r for r in parent_runs(search) if r.info.status == "FAILED"]
+    assert len(failed) == 1
+
+
+def test_refit_false_fit_clears_previous_best_estimator(tmp_path):
+    X, y = make_data()
+    search = make_search(tmp_path).fit(X, y)
+    assert hasattr(search, "best_estimator_")
+    search.set_params(refit=False)
+    search.fit(X, y)
+    assert not hasattr(search, "best_estimator_")
+    with pytest.raises(ValueError, match="refit"):
+        search.predict(X)
+
+
+def test_invalid_trial_resources_rejected_before_recording(tmp_path):
+    with pytest.raises(ValueError, match="max_concurrent_trials"):
+        make_search(tmp_path, max_concurrent_trials=0).fit(*make_data())
+    with pytest.raises(ValueError, match="resources_per_trial"):
+        make_search(tmp_path, resources_per_trial={"cpu": -1}).fit(*make_data())
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None

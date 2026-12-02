@@ -1,12 +1,13 @@
 """Refit, test comparison, registry versions and champion alias.
 
-Designs D8/D9 and the model-promotion spec. After each session the challenger
-(best completed trial) and the current champion are refit on the current
-snapshot's train+validation data, scored on the held-out test set the search
-never saw, and the winner is registered as a new model version carrying the
-``champion`` alias. A retained champion still gains a new version trained on
-the current snapshot. Both refits share one seed, and the challenger must beat
-the champion by more than a configurable margin.
+Design D8 and the model-promotion spec. Promotion is an explicit step after
+``fit``: ``promote(X_test, y_test)`` on a fitted search refits the current
+champion's config on the data retained by ``fit``, scores both refit models
+on the test data with the session's scorer, and registers the winner as a
+new model version carrying the ``champion`` alias. A retained champion still
+gains a new version trained on the current data. Both refits share the
+session's common refit seed, and the challenger must beat the champion by
+more than a configurable margin (in scorer units, greater-is-better).
 """
 
 from __future__ import annotations
@@ -18,40 +19,33 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import lightgbm as lgb
 from filelock import FileLock
+from sklearn.base import clone
+from sklearn.pipeline import Pipeline
 
-from hpo_template.data import PreparedData
-from hpo_template.seeds import OUTCOME_COMPLETED, TrialRow, canonical_config
-from hpo_template.space import _MISSING, Space
+from hpo_template.seeds import OUTCOME_COMPLETED, canonical_config
+from hpo_template.space import config_offender, fill_defaults
 
 CHAMPION_ALIAS = "champion"
-
-# LightGBM parameter aliases for the boosting-round count. These take
-# precedence over the num_boost_round function argument, so they must be
-# stripped when the caller's chosen training length must win.
-ITER_COUNT_ALIASES = frozenset({
-    "num_iterations", "num_iteration", "n_iter", "num_tree", "num_trees",
-    "num_round", "num_rounds", "nrounds", "num_boost_round", "n_estimators",
-    "max_iter",
-})
-
-
-def _promotion_lock(model_name: str) -> FileLock:
-    import mlflow
-
-    identity = f"{mlflow.get_tracking_uri()}\0{model_name}"
-    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
-    path = Path(tempfile.gettempdir()) / "hpo-template-locks" / f"{digest}.lock"
-    return FileLock(path)
-
-
-SUPPORTED_TEST_METRICS = ("rmse", "mae", "mse", "r2", "l1", "l2")
 
 DECISION_FIRST = "first promotion"
 DECISION_CHALLENGER = "challenger promoted"
 DECISION_RETAINED = "champion retained"
 DECISION_NO_BASELINE = "promoted without baseline"
+
+LEGACY_IDENTITY = "legacy-lightgbm"
+
+
+def promotion_lock(model_name: str, tracking_uri: str) -> FileLock:
+    """Per-model lock serializing promotions across local sessions.
+
+    Keyed to the fitted search's bound registry URI (not the process-wide
+    MLflow URI, which a later fit may have repointed) and the model name.
+    """
+    identity = f"{tracking_uri}\0{model_name}"
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    path = Path(tempfile.gettempdir()) / "hpo-template-locks" / f"{digest}.lock"
+    return FileLock(path)
 
 
 @dataclass
@@ -61,27 +55,38 @@ class PromotionOutcome:
     champion_test: float | None
     margin: float
     champion_version: int
-    config: dict[str, Any]  # the winning config (full, resolved)
-    training_length: int
+    config: dict[str, Any]  # the winning config (full, resolved, seeded)
+    training_length: int | None
 
 
 @dataclass
 class ChampionInfo:
     config: dict[str, Any]
     version: int
+    estimator_identity: str
 
 
-def pick_challenger(rows: list[TrialRow], direction: str) -> TrialRow:
-    """Best completed trial in the session's direction."""
-    completed = [r for r in rows if r.outcome == OUTCOME_COMPLETED]
-    if not completed:
-        raise ValueError(
-            "no trial completed in this session; cannot select a challenger"
-        )
-    if direction == "minimize":
-        return min(completed, key=lambda r: r.metric)  # type: ignore[type-var]
-    return max(completed, key=lambda r: r.metric)  # type: ignore[type-var]
+# --- estimator identity ---------------------------------------------------------
 
+def estimator_identity(estimator: Any) -> str:
+    """Canonical JSON identity: step names plus each estimator type's
+    ``module:qualname``, recursing into nested pipelines.
+
+    The module is included so a user class that shares a name with a library
+    class is a different identity. Fixed constructor arguments are excluded.
+    """
+    def ident(est: Any) -> Any:
+        if isinstance(est, Pipeline):
+            return [
+                [name, ident(step) if not isinstance(step, str) else step]
+                for name, step in est.steps
+            ]
+        return f"{type(est).__module__}:{type(est).__qualname__}"
+
+    return json.dumps(ident(estimator), separators=(",", ":"))
+
+
+# --- champion lookup and runnability ---------------------------------------------
 
 def get_champion(client: Any, model_name: str) -> ChampionInfo | None:
     """The current champion's config, read from the alias's version tags.
@@ -108,309 +113,367 @@ def get_champion(client: Any, model_name: str) -> ChampionInfo | None:
             f"champion version {alias.version} of '{model_name}' has no "
             "config tag; refusing to promote without a baseline"
         )
-    return ChampionInfo(config=json.loads(config_json), version=alias.version)
-
-
-def assert_scorable(metric_name: str) -> None:
-    """Reject metrics the test-set comparison cannot score, before tuning."""
-    if metric_name not in SUPPORTED_TEST_METRICS:
-        raise ValueError(
-            f"metric '{metric_name}' cannot be scored on the test set; "
-            f"supported: {', '.join(SUPPORTED_TEST_METRICS)}"
-        )
+    return ChampionInfo(
+        config=json.loads(config_json),
+        version=alias.version,
+        # Champions registered before this API carry no identity tag.
+        estimator_identity=version.tags.get("estimator_identity",
+                                            LEGACY_IDENTITY),
+    )
 
 
 def check_champion_runnable(
-    config: dict[str, Any], space: Space, policy: str
+    champion: ChampionInfo,
+    *,
+    mode: str,
+    estimator: Any,
+    distributions: dict,
+    defaults: dict[str, Any] | None,
+    policy: str,
 ) -> tuple[bool, dict[str, Any], str | None]:
-    """Runnable iff config names match the space, after defaults are filled.
+    """Mode-specific runnability of the champion's config (design D8).
 
-    Declared defaults are filled in only under the ``defaults`` policy (spec);
-    under ``fresh`` a champion missing an added hyperparameter is not runnable.
-    Values outside current bounds are explicitly allowed. Returns
-    (ok, filled_config, offending_name).
+    Identity equality is required in every mode. Fresh and warm check the
+    config's names against the current space after ``defaults`` fills
+    declared defaults (values outside current bounds stay runnable); greedy
+    applies the complete config verbatim through ``set_params``. Returns
+    (ok, filled_config, reason).
     """
-    filled = dict(config)
+    current_identity = estimator_identity(estimator)
+    if champion.estimator_identity != current_identity:
+        return False, dict(champion.config), (
+            f"estimator changed (champion: {champion.estimator_identity}, "
+            f"current: {current_identity})"
+        )
+    if mode == "greedy":
+        probe = clone(estimator)
+        for name, value in champion.config.items():
+            try:
+                probe.set_params(**{name: value})
+            except ValueError as exc:
+                return False, dict(champion.config), (
+                    f"parameter '{name}' rejected by the estimator: {exc}"
+                )
+        return True, dict(champion.config), None
+    filled = dict(champion.config)
     missing = []
-    for name in space.names:
+    for name in distributions:
         if name not in filled:
-            if policy == "defaults" and space[name].default is not _MISSING:
-                filled[name] = space[name].default
+            if policy == "defaults" and defaults and name in defaults:
+                filled[name] = defaults[name]
             else:
                 missing.append(name)
-    extras = [n for n in filled if n not in space.names]
+    deep_params = clone(estimator).get_params(deep=True)
+    extras = [
+        n for n in filled
+        if n not in distributions
+        # The common refit seed is applied to every deep random_state
+        # parameter after config resolution, so registered configs carry it
+        # even when it was never searched; it stays runnable (and is
+        # overridden by the new session's own refit seed).
+        and not (
+            (n == "random_state" or n.endswith("__random_state"))
+            and n in deep_params
+        )
+    ]
     if extras:
-        return False, filled, extras[0]
+        return False, filled, (
+            f"it uses hyperparameter '{extras[0]}', which the current "
+            "search space no longer has"
+        )
     if missing:
-        return False, filled, missing[0]
+        return False, filled, (
+            f"it lacks hyperparameter '{missing[0]}', which the current "
+            "search space adds" + (
+                " with no declared default" if policy == "defaults"
+                else " (the 'fresh' policy fills no defaults)")
+        )
     return True, filled, None
 
 
-def _not_runnable_error(
-    champion: ChampionInfo, offending: str | None, space: Space, policy: str
-) -> ValueError:
-    """Error for an unrunnable champion, naming the hyperparameter and the fix."""
-    if offending is not None and offending not in space.names:
-        why = (f"it uses hyperparameter '{offending}', which the current "
-               "search space no longer has")
-    else:
-        why = (f"it lacks hyperparameter '{offending}', which the current "
-               "search space adds" + (
-                   " with no declared default" if policy == "defaults"
-                   else " (the 'fresh' policy fills no defaults)"))
+def _not_runnable_error(champion: ChampionInfo, reason: str | None) -> ValueError:
     return ValueError(
-        f"champion config (version {champion.version}) is not runnable: {why}; "
-        "pass --allow-no-baseline (allow_no_baseline=True) to promote the "
-        "challenger without a baseline comparison"
+        f"champion config (version {champion.version}) is not runnable: "
+        f"{reason}; pass allow_no_baseline=True to promote the challenger "
+        "without a baseline comparison"
     )
 
 
 def require_runnable_baseline(
-    client: Any, model_name: str, space: Space, settings: Any
+    client: Any,
+    model_name: str | None,
+    *,
+    mode: str,
+    estimator: Any,
+    distributions: dict,
+    defaults: dict[str, Any] | None,
+    policy: str,
+    allow_no_baseline: bool,
 ) -> None:
     """Fail before any trial runs if promotion is bound to fail.
 
-    Whether the champion's config is runnable depends only on the registry
-    and the current search space, so a session that would fail at the
-    promotion step (spec: model-promotion, "Champion config must be
-    runnable") is rejected before it spends its trial budget. This mostly
-    catches forced-fresh sessions after a hyperparameter was removed or
-    added. :func:`run` repeats the check, since the registry may change while
-    the session runs.
+    Whether the champion's config is runnable depends only on the registry,
+    the estimator and the current search space, so a session that would fail
+    at the promotion step is rejected before it spends its trial budget.
+    :func:`promote_search` repeats the check, since the registry may change
+    while the session runs.
     """
-    champion = get_champion(client, model_name)
-    if champion is None or settings.allow_no_baseline:
+    if model_name is None:
         return
-    ok, _, offending = check_champion_runnable(champion.config, space, settings.policy)
+    champion = get_champion(client, model_name)
+    if champion is None or allow_no_baseline:
+        return
+    ok, _, reason = check_champion_runnable(
+        champion, mode=mode, estimator=estimator, distributions=distributions,
+        defaults=defaults, policy=policy,
+    )
     if not ok:
-        raise _not_runnable_error(champion, offending, space, settings.policy)
+        raise _not_runnable_error(champion, reason)
 
 
-def score_metric(metric_name: str, y_true: Any, y_pred: Any) -> float:
-    import numpy as np
-    from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+# --- refits -----------------------------------------------------------------------
 
-    try:
-        from sklearn.metrics import root_mean_squared_error
+def apply_refit_seed(estimator: Any, seed: int) -> dict[str, Any]:
+    """Set every deep ``random_state`` parameter to the common refit seed.
 
-        rmse = lambda yt, yp: float(root_mean_squared_error(yt, yp))  # noqa: E731
-    except ImportError:  # older sklearn
-        rmse = lambda yt, yp: float(np.sqrt(mean_squared_error(yt, yp)))  # noqa: E731
-    scorers = {
-        "rmse": rmse,
-        "mae": lambda yt, yp: float(mean_absolute_error(yt, yp)),
-        "mse": lambda yt, yp: float(mean_squared_error(yt, yp)),
-        "r2": lambda yt, yp: float(r2_score(yt, yp)),
-        # LightGBM aliases (see LightGBM's parameter docs).
-        "l1": lambda yt, yp: float(mean_absolute_error(yt, yp)),
-        "l2": lambda yt, yp: float(mean_squared_error(yt, yp)),
-    }
-    if metric_name not in scorers:
-        raise ValueError(f"unsupported metric '{metric_name}' for test scoring")
-    return scorers[metric_name](y_true, y_pred)
-
-
-def determine_training_length(
-    config: dict[str, Any],
-    data: PreparedData,
-    rows: list[TrialRow],
-    *,
-    fixed_params: dict[str, Any],
-    metric_name: str,
-    num_boost_round: int,
-    early_stopping_rounds: int,
-    seed: int,
-) -> int:
-    """Training length from the current snapshot (design D8).
-
-    Reuse the length of this session's completed trial with the exact config;
-    otherwise run one validation fit with early stopping on the current
-    validation set.
+    Returns the applied parameter mapping, so the resolved config recorded
+    for registration includes the actual seed.
     """
+    params = {
+        name: seed
+        for name in estimator.get_params(deep=True)
+        if name == "random_state" or name.endswith("__random_state")
+    }
+    if params:
+        estimator.set_params(**params)
+    return params
+
+
+def beats(challenger: float, champion: float, margin: float) -> bool:
+    """Challenger wins only by more than the margin, in scorer units."""
+    return challenger - champion > margin
+
+
+def _champion_training_length(search: Any, config: dict[str, Any]) -> int | None:
+    """Training length for the champion refit (design D8).
+
+    Only sessions that used stepwise training have one. The best step of
+    this session's completed trial with the exact config is reused;
+    otherwise a fresh stepwise run on the session's single split finds it.
+    """
+    if not search._stepwise:
+        return None
     wanted = canonical_config(config)
-    for row in rows:
-        if row.outcome == OUTCOME_COMPLETED and canonical_config(row.config) == wanted:
-            # Design D8 step 1: reuse the trial's best iteration; fall back
-            # to the recorded training length when it is unavailable.
-            return int(row.best_iteration or row.training_length
-                       or num_boost_round)
-
-    features = data.features
-    train_set = lgb.Dataset(data.train[features], label=data.train[data.target_col])
-    val_set = lgb.Dataset(data.val[features], label=data.val[data.target_col],
-                          reference=train_set)
-    params = {**fixed_params, **config, "seed": seed, "verbosity": -1,
-              "metric": metric_name}
-    params = {k: v for k, v in params.items() if k not in ITER_COUNT_ALIASES}
-    booster = lgb.train(
-        params,
-        train_set,
-        num_boost_round=num_boost_round,
-        valid_sets=[val_set],
-        valid_names=["val"],
-        callbacks=[lgb.early_stopping(early_stopping_rounds,
-                                      first_metric_only=True, verbose=False)],
+    for row in search._rows:
+        if row.outcome == OUTCOME_COMPLETED and \
+                canonical_config(row.config) == wanted:
+            return int(row.best_step or row.training_length)
+    X, y, _, folds = search._fit_data
+    (train_idx, val_idx) = folds[0]
+    # The probe must train with the champion's resolved config, or the
+    # length it selects would belong to a different model.
+    probe = clone(search._promotion_snapshot["estimator"]).set_params(**config)
+    result = probe.fit_steps(
+        _take(X, train_idx), _take(y, train_idx),
+        _take(X, val_idx), _take(y, val_idx),
+        scorer=search.scorer_, max_steps=search.max_iter,
+        on_step=lambda *args: None,
     )
-    return int(booster.best_iteration or num_boost_round)
+    return int(result.best_step)
 
 
-def refit(
-    config: dict[str, Any],
-    data: PreparedData,
-    *,
-    fixed_params: dict[str, Any],
-    metric_name: str,
-    length: int,
-    seed: int,
-) -> lgb.Booster:
-    """Refit on train+validation combined with a fixed training length."""
-    import pandas as pd
+def _take(data: Any, idx: Any) -> Any:
+    if hasattr(data, "iloc"):
+        return data.iloc[idx]
+    import numpy as np
 
-    trainval = pd.concat([data.train, data.val], ignore_index=True)
-    features = data.features
-    train_set = lgb.Dataset(trainval[features], label=trainval[data.target_col])
-    params = {**fixed_params, **config, "seed": seed, "verbosity": -1,
-              "metric": metric_name}
-    params = {k: v for k, v in params.items() if k not in ITER_COUNT_ALIASES}
-    return lgb.train(params, train_set, num_boost_round=length)
+    return np.asarray(data)[idx]
 
 
-def beats(challenger: float, champion: float, margin: float, direction: str) -> bool:
-    """Challenger wins only by more than the margin, in the metric direction."""
-    return (champion - challenger > margin) if direction == "minimize" else (
-        challenger - champion > margin
-    )
+def _refit_champion(search: Any, config: dict[str, Any]) -> tuple[Any, int | None]:
+    """Refit the champion's resolved config on the data retained by ``fit``."""
+    est = clone(search._promotion_snapshot["estimator"]).set_params(**config)
+    X, y, _, _ = search._fit_data
+    length = _champion_training_length(search, config)
+    if length is not None:
+        est.fit_with_length(X, y, length)
+    else:
+        est.fit(X, y)
+    return est, length
 
 
-def _run_unlocked(
-    client: Any,
-    *,
-    parent_run_id: str,
-    model_name: str,
-    rows: list[TrialRow],
-    data: PreparedData,
-    user_cfg: Any,
-    space: Space,
-    settings: Any,
-) -> PromotionOutcome:
-    """Run promotion for one session; returns the outcome it records.
+# --- the promotion step -------------------------------------------------------------
 
-    First promotions and promotions without a baseline do no comparison, so
-    their test scores are None. The caller holds the per-model promotion lock.
+def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
+                   *, test_data_version: str) -> PromotionOutcome:
+    """Compare champion and challenger on test data and publish the winner.
+
+    The caller (``HPOSearchCV.promote``) holds the per-model promotion lock,
+    has validated that the search is fitted, names a model and has not been
+    promoted before, and logs the test dataset input.
     """
     import mlflow
 
-    direction = user_cfg.metric.direction
-    margin = user_cfg.promotion_margin
-    challenger_row = pick_challenger(rows, direction)
-    challenger_cfg = dict(challenger_row.config)
+    snapshot = search._promotion_snapshot
+    estimator = snapshot["estimator"]
+    model_name = search.model_name
+    margin = snapshot["promotion_margin"]
+    scorer = search.scorer_
 
-    def train_length(cfg: dict[str, Any]) -> int:
-        return determine_training_length(
-            cfg, data, rows,
-            fixed_params=user_cfg.fixed_params,
-            metric_name=user_cfg.metric.name,
-            num_boost_round=user_cfg.num_boost_round,
-            early_stopping_rounds=user_cfg.early_stopping_rounds,
-            seed=settings.seed,
+    challenger_test = float(scorer(search.best_estimator_, X_test, y_test))
+    if challenger_test != challenger_test:
+        raise ValueError(
+            "the challenger's test score is NaN; refusing to promote "
+            "without a usable comparison"
         )
-
-    features = data.features
-    y_test = data.test[data.target_col]
-
-    def test_score(booster: lgb.Booster) -> float:
-        pred = booster.predict(data.test[features])
-        return score_metric(user_cfg.metric.name, y_test, pred)
-
-    challenger_test: float | None = None
     champion_test: float | None = None
 
     champion = get_champion(client, model_name)
     if champion is None:
         decision = DECISION_FIRST
-        length = train_length(challenger_cfg)
-        winner_cfg = challenger_cfg
-        winner_booster = refit(
-            winner_cfg, data, fixed_params=user_cfg.fixed_params,
-            metric_name=user_cfg.metric.name, length=length, seed=settings.seed,
-        )
-        challenger_test = test_score(winner_booster)
+        winner_config = dict(search._refit_config)
+        winner_estimator = search.best_estimator_
+        training_length = search._best_training_length
     else:
-        ok, filled, offending = check_champion_runnable(
-            champion.config, space, settings.policy
+        ok, filled, reason = check_champion_runnable(
+            champion,
+            mode=search.mode_run_,
+            estimator=estimator,
+            distributions=snapshot["param_distributions"],
+            defaults=snapshot["param_defaults"],
+            policy=snapshot["policy"],
         )
         if not ok:
-            if not settings.allow_no_baseline:
-                raise _not_runnable_error(champion, offending, space,
-                                          settings.policy)
+            if not snapshot["allow_no_baseline"]:
+                raise _not_runnable_error(champion, reason)
             decision = DECISION_NO_BASELINE
-            length = train_length(challenger_cfg)
-            winner_cfg = challenger_cfg
-            winner_booster = refit(
-                winner_cfg, data, fixed_params=user_cfg.fixed_params,
-                metric_name=user_cfg.metric.name, length=length,
-                seed=settings.seed,
-            )
-            challenger_test = test_score(winner_booster)
+            winner_config = dict(search._refit_config)
+            winner_estimator = search.best_estimator_
+            training_length = search._best_training_length
         else:
-            chal_length = train_length(challenger_cfg)
-            chal_booster = refit(
-                challenger_cfg, data, fixed_params=user_cfg.fixed_params,
-                metric_name=user_cfg.metric.name, length=chal_length,
-                seed=settings.seed,
-            )
-            champ_length = train_length(filled)
-            champ_booster = refit(
-                filled, data, fixed_params=user_cfg.fixed_params,
-                metric_name=user_cfg.metric.name, length=champ_length,
-                seed=settings.seed,
-            )
-            challenger_test = test_score(chal_booster)
-            champion_test = test_score(champ_booster)
-            if beats(challenger_test, champion_test, margin, direction):
+            # The champion refit starts from the filled config; the session's
+            # common refit seed is applied after config resolution, exactly
+            # as for the challenger, so both use identical realized seeds.
+            seeded = dict(filled)
+            seeded.update({
+                name: search._refit_seed
+                for name in clone(estimator)
+                .set_params(**filled).get_params(deep=True)
+                if name == "random_state" or name.endswith("__random_state")
+            })
+            champion_estimator, champion_length = _refit_champion(search, seeded)
+            champion_test = float(scorer(champion_estimator, X_test, y_test))
+            if champion_test != champion_test:
+                raise ValueError(
+                    "the champion's test score is NaN; refusing to compare "
+                    "or move the champion alias"
+                )
+            if beats(challenger_test, champion_test, margin):
                 decision = DECISION_CHALLENGER
-                length = chal_length
-                winner_cfg = challenger_cfg
-                winner_booster = chal_booster
+                winner_config = dict(search._refit_config)
+                winner_estimator = search.best_estimator_
+                training_length = search._best_training_length
             else:
                 decision = DECISION_RETAINED
-                length = champ_length
-                winner_cfg = filled
-                winner_booster = champ_booster
+                winner_config = seeded
+                winner_estimator = champion_estimator
+                training_length = champion_length
 
-    # Log the winner's refit model on the parent run and register it. The
-    # model is saved and uploaded as artifacts rather than logged inside an
-    # mlflow.start_run block, because start_run marks the parent FINISHED on
-    # exit — mid-promotion, before registration, tags and the alias move.
-    # All version metadata is written before the champion alias moves, so a
-    # metadata failure leaves the previous champion selected.
-    import tempfile
+    # Register the winner through the search's bound client (never the
+    # process-wide tracking URI, which a later fit may have repointed). All
+    # version metadata is written before the champion alias moves, so a
+    # metadata failure leaves the previous champion selected. A retry after
+    # such a failure resumes the version this session already registered
+    # instead of creating another one (and conflicting on the run's
+    # champion_version param).
+    from mlflow.exceptions import MlflowException
 
-    with tempfile.TemporaryDirectory() as tmp:
-        mlflow.lightgbm.save_model(winner_booster, tmp)
-        client.log_artifacts(parent_run_id, tmp, artifact_path="model")
-    model_uri = f"runs:/{parent_run_id}/model"
-    registered = mlflow.register_model(
-        model_uri, model_name, tags={"session_id": parent_run_id}
-    )
-    version = registered.version
+    try:
+        candidates = client.search_model_versions(f"name='{model_name}'")
+    except MlflowException:
+        candidates = []
+    pending = [
+        v for v in candidates
+        if v.tags.get("session_id") == search.parent_run_id_
+    ]
+    winner_config_json = json.dumps(winner_config, sort_keys=True, default=str)
+    if pending:
+        resumed = max(pending, key=lambda v: int(v.version))
+        if resumed.tags.get("config") != winner_config_json:
+            # The champion changed between attempts, so this retry computed
+            # a different winner; reusing the pending version would tag it
+            # with a config its artifact was not trained with.
+            raise ValueError(
+                "stale promotion attempt: the champion changed since this "
+                "session's first promote call, so the winner differs from "
+                "the already-registered version; re-fit the search and "
+                "promote the new session instead"
+            )
+        version = str(resumed.version)
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            # skops (the MLflow 3.x default) rejects user pipeline classes;
+            # the template's estimators are user code, so serialize with
+            # pickle.
+            mlflow.sklearn.save_model(
+                winner_estimator, tmp,
+                serialization_format=mlflow.sklearn.SERIALIZATION_FORMAT_PICKLE,
+            )
+            client.log_artifacts(search.parent_run_id_, tmp,
+                                 artifact_path="model")
+        model_uri = f"runs:/{search.parent_run_id_}/model"
+        try:
+            client.create_registered_model(model_name)
+        except MlflowException as exc:
+            if str(getattr(exc, "error_code", "")) != "RESOURCE_ALREADY_EXISTS":
+                raise
+        registered = client.create_model_version(
+            model_name, model_uri, run_id=search.parent_run_id_,
+            tags={"session_id": search.parent_run_id_},
+        )
+        version = registered.version
     client.set_model_version_tag(model_name, version, "config",
-                                 json.dumps(winner_cfg, sort_keys=True))
-    client.set_model_version_tag(model_name, version, "data_version", data.version)
-    client.set_model_version_tag(model_name, version, "session_id", parent_run_id)
-    client.set_model_version_tag(model_name, version, "challenger_test_score",
+                                 winner_config_json)
+    client.set_model_version_tag(model_name, version, "estimator_identity",
+                                 estimator_identity(estimator))
+    client.set_model_version_tag(model_name, version, "scorer",
+                                 search._scorer_description)
+    client.set_model_version_tag(model_name, version, "data_version",
+                                 search.data_version_)
+    client.set_model_version_tag(model_name, version, "test_data_version",
+                                 test_data_version)
+    client.set_model_version_tag(model_name, version, "session_id",
+                                 search.parent_run_id_)
+    client.set_model_version_tag(model_name, version,
+                                 "challenger_test_score",
                                  str(challenger_test))
     client.set_model_version_tag(model_name, version, "champion_test_score",
                                  str(champion_test))
     client.set_model_version_tag(model_name, version, "decision", decision)
 
-    client.log_param(parent_run_id, "promotion_decision", decision)
-    client.log_param(parent_run_id, "challenger_test_score",
-                     "null" if challenger_test is None else challenger_test)
-    client.log_param(parent_run_id, "champion_test_score",
-                     "null" if champion_test is None else champion_test)
-    client.log_param(parent_run_id, "promotion_margin", margin)
-    client.log_param(parent_run_id, "champion_version", version)
+    # Run params are immutable in MLflow: a retry whose values match skips
+    # the write, and one whose values changed is a stale attempt (the
+    # champion moved between attempts) and must not overwrite history.
+    def log_param_once(key: str, value: Any) -> None:
+        existing = client.get_run(search.parent_run_id_).data.params.get(key)
+        text = str(value)
+        if existing is None:
+            client.log_param(search.parent_run_id_, key, value)
+        elif existing != text:
+            raise ValueError(
+                f"stale promotion attempt: the run already records "
+                f"'{key}={existing}' but this attempt computed '{text}'; "
+                "the champion changed between attempts — re-fit the search "
+                "and promote the new session instead"
+            )
+
+    log_param_once("promotion_decision", decision)
+    log_param_once("challenger_test_score",
+                   "null" if challenger_test is None else challenger_test)
+    log_param_once("champion_test_score",
+                   "null" if champion_test is None else champion_test)
+    log_param_once("promotion_margin", margin)
+    log_param_once("champion_version", version)
     client.set_registered_model_alias(model_name, CHAMPION_ALIAS, version)
 
     return PromotionOutcome(
@@ -419,31 +482,6 @@ def _run_unlocked(
         champion_test=champion_test,
         margin=margin,
         champion_version=version,
-        config=winner_cfg,
-        training_length=length,
+        config=winner_config,
+        training_length=training_length,
     )
-
-
-def run(
-    client: Any,
-    *,
-    parent_run_id: str,
-    model_name: str,
-    rows: list[TrialRow],
-    data: PreparedData,
-    user_cfg: Any,
-    space: Space,
-    settings: Any,
-) -> PromotionOutcome:
-    """Compare and publish atomically with respect to other local sessions."""
-    with _promotion_lock(model_name):
-        return _run_unlocked(
-            client,
-            parent_run_id=parent_run_id,
-            model_name=model_name,
-            rows=rows,
-            data=data,
-            user_cfg=user_cfg,
-            space=space,
-            settings=settings,
-        )
