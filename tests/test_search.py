@@ -12,7 +12,8 @@ from optuna.distributions import (
     IntDistribution,
 )
 from sklearn.base import BaseEstimator, RegressorMixin, clone, is_classifier
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import get_scorer
 from sklearn.model_selection import PredefinedSplit
 from sklearn.pipeline import Pipeline
@@ -492,6 +493,55 @@ def test_classifier_with_string_labels_end_to_end(tmp_path):
     # columns follow classes_ order: compare with the best estimator directly
     np.testing.assert_allclose(proba, s.best_estimator_.predict_proba(X))
     assert set(s.predict(X)) <= {"no", "yes"}
+    assert hasattr(s, "decision_function") == hasattr(
+        s.best_estimator_, "decision_function"
+    )
+    roc_auc = get_scorer("roc_auc")
+    assert roc_auc(s, X, y) == pytest.approx(roc_auc(s.best_estimator_, X, y))
+
+
+def test_scorer_falls_back_when_decision_function_is_unavailable(tmp_path):
+    X, y = make_clf_data()
+    estimator = Pipeline([
+        ("model", RandomForestClassifier(n_estimators=2, random_state=0)),
+    ])
+    search = make_search(
+        tmp_path,
+        estimator=estimator,
+        param_distributions={
+            "model__max_depth": IntDistribution(2, 4),
+        },
+        scoring="roc_auc",
+        n_trials=1,
+    ).fit(X, y)
+    assert not hasattr(search.best_estimator_, "decision_function")
+    assert not hasattr(search, "decision_function")
+    roc_auc = get_scorer("roc_auc")
+    assert roc_auc(search, X, y) == pytest.approx(
+        roc_auc(search.best_estimator_, X, y)
+    )
+
+
+def test_decision_function_delegates_when_estimator_supports_it(tmp_path):
+    X, y = make_clf_data()
+    estimator = Pipeline([
+        ("scale", StandardScaler()),
+        ("model", LogisticRegression(max_iter=1000)),
+    ])
+    search = make_search(
+        tmp_path,
+        estimator=estimator,
+        param_distributions={
+            "model__C": FloatDistribution(0.1, 1.0),
+        },
+        scoring="roc_auc",
+        n_trials=1,
+    ).fit(X, y)
+    assert hasattr(search, "decision_function")
+    np.testing.assert_allclose(
+        search.decision_function(X),
+        search.best_estimator_.decision_function(X),
+    )
 
 
 # --- review regressions -------------------------------------------------------

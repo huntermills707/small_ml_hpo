@@ -12,7 +12,11 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from hpo_template.stepwise import StepwisePipeline, _StepViewRegressor
+from hpo_template.stepwise import (
+    StepwisePipeline,
+    _StepViewClassifier,
+    _StepViewRegressor,
+)
 
 
 def make_reg_data(seed: int = 0, n: int = 240):
@@ -408,6 +412,20 @@ def test_single_class_lightgbm_training_split_predicts_observed_label():
     )
     assert predictions
     assert set(predictions) == {"no"}
+
+
+def test_single_class_callable_objective_preserves_raw_predictions():
+    class Booster:
+        params = {}
+
+        def predict(self, X, **kwargs):
+            return np.linspace(-1.0, 1.0, len(X))
+
+    view = _StepViewClassifier(
+        None, Booster(), 1, np.array(["no"]), raw_output=True
+    )
+    predictions = view.predict(np.ones((4, 2)))
+    np.testing.assert_allclose(predictions, np.linspace(-1.0, 1.0, 4))
 
 
 def test_replacing_final_step_does_not_mutate_shared_steps():

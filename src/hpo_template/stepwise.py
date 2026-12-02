@@ -126,12 +126,12 @@ class _StepViewClassifier(ClassifierMixin, _StepViewBase):
         return raw
 
     def predict(self, X: Any) -> np.ndarray:
-        if self.classes_ is not None and len(self.classes_) == 1:
-            return np.repeat(self.classes_[0], len(X))
         if self.raw_output:
             # LGBMClassifier.predict also returns raw scores with a
             # callable objective.
             return self._raw(X)
+        if self.classes_ is not None and len(self.classes_) == 1:
+            return np.repeat(self.classes_[0], len(X))
         proba = self.predict_proba(X)
         return self.classes_[np.argmax(proba, axis=1)]
 

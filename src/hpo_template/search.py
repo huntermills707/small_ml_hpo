@@ -21,6 +21,7 @@ import numpy as np
 from sklearn.base import BaseEstimator, MetaEstimatorMixin, clone, is_classifier
 from sklearn.metrics import check_scoring
 from sklearn.model_selection import check_cv
+from sklearn.utils.metaestimators import available_if
 from sklearn.utils.validation import check_is_fitted
 
 from hpo_template import promotion, tracking
@@ -54,6 +55,14 @@ def _derive_refit_seed(random_state: Any) -> int:
     if random_state is None:
         return int(np.random.default_rng().integers(0, 2**31 - 1))
     return int(np.random.RandomState(random_state).randint(0, 2**31 - 1))
+
+
+def _best_estimator_has(attr: str) -> Any:
+    def check(search: "HPOSearchCV") -> bool:
+        search._check_refit()
+        return hasattr(search.best_estimator_, attr)
+
+    return check
 
 
 class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
@@ -622,6 +631,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
         self._check_refit()
         return self.best_estimator_.predict_proba(X)
 
+    @available_if(_best_estimator_has("decision_function"))
     def decision_function(self, X: Any) -> Any:
         self._check_refit()
         return self.best_estimator_.decision_function(X)
