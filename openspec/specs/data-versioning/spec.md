@@ -6,61 +6,55 @@ Turns each full data snapshot into a train, validation and test split with a con
 
 ## Requirements
 
-### Requirement: Snapshot loading
-The system SHALL obtain each session's data from a user-supplied snapshot loader that returns the complete tabular dataset for that refresh, including a time column and a target column. A snapshot SHALL be treated as a full replacement of any earlier snapshot, never as an increment.
-
-#### Scenario: Loader returns a full snapshot
-- **WHEN** a session starts and the loader returns a table with the configured time and target columns
-- **THEN** the system uses that table, and only that table, as the session's data
-
-#### Scenario: Required column missing
-- **WHEN** the loader returns a table without the configured time column or target column
-- **THEN** the session fails before any trial runs, with an error naming the missing column
-
-### Requirement: Optional preprocessing hook
-The system SHALL apply a user-supplied preprocessing hook to the snapshot before splitting, when one is configured. When none is configured, the snapshot SHALL be used unchanged.
-
-#### Scenario: Hook drops old rows
-- **WHEN** a hook is configured that removes rows older than a cutoff
-- **THEN** the removed rows appear in none of the train, validation or test sets
-
-#### Scenario: No hook configured
-- **WHEN** no preprocessing hook is configured
-- **THEN** the split is computed from the snapshot exactly as the loader returned it
-
 ### Requirement: Temporal split
-The system SHALL split the preprocessed snapshot by the time column into a test set (the most recent window), a validation set (the window immediately before it) and a training set (all earlier rows). Window lengths SHALL be configurable.
+The system SHALL provide a temporal split helper that divides a table by a time column into the rows of the most recent window and all earlier rows. Window lengths SHALL be configurable as whole time units or calendar offsets. Applied twice, it yields test, validation and training sets. A split that leaves either side empty SHALL fail with an error naming the empty side.
 
 #### Scenario: Split by time
-- **WHEN** a snapshot covers months 1 to 9, with one-month validation and test windows
-- **THEN** the test set holds month 9, the validation set holds month 8, and the training set holds months 1 to 7
+- **WHEN** a snapshot covers months 1 to 9 and the helper is applied with a one-month window, then applied again to the earlier rows with a one-month window
+- **THEN** the first split's recent side holds month 9, the second's holds month 8, and the remaining rows hold months 1 to 7
 
 #### Scenario: Empty split
-- **WHEN** the configured windows leave the train, validation or test set with no rows
-- **THEN** the session fails before any trial runs, with an error naming the empty set
+- **WHEN** the configured window leaves either side with no rows
+- **THEN** the helper fails with an error naming the empty side
 
 ### Requirement: Content-derived data version
-The system SHALL derive a data version from the contents of the train, validation and test sets after preprocessing, together with the split configuration. The same contents and configuration SHALL always produce the same data version.
+The system SHALL record `fit` data as a training dataset input and score/promote test data as a test dataset input. Each dataset's digest SHALL cover the full ordered features, target and groups, including column names and types, and nothing else: the cross-validation and scorer SHALL NOT affect it. Identical data SHALL produce the same version.
 
 #### Scenario: Same snapshot, same version
-- **WHEN** two sessions load identical snapshots with the same hook and split configuration
+- **WHEN** two sessions are fitted on identical features and target
 - **THEN** both sessions record the same data version
 
-#### Scenario: Restated row changes the version
-- **WHEN** a new snapshot differs from an earlier one in a single value of a single row that survives preprocessing
-- **THEN** the new session records a different data version
+#### Scenario: Cross-validation or scorer does not change the version
+- **WHEN** the same data is fitted with a different cross-validation splitter or a different scorer
+- **THEN** the session records the same data version, and the splitter and scorer differences appear in the session's own record
 
 #### Scenario: Split configuration changes the version
-- **WHEN** the same snapshot is split with a different validation or test window length
-- **THEN** the session records a different data version
+- **WHEN** the same snapshot is split with a different validation or test window length before `fit`
+- **THEN** different rows reach `fit`, and the session records a different data version
+
+#### Scenario: Restated row changes the version
+- **WHEN** a new snapshot differs from an earlier one in a single value of a single row passed to `fit`
+- **THEN** the new session records a different data version
+
+#### Scenario: Row order changes the version
+- **WHEN** the same rows are passed to `fit` in a different order
+- **THEN** the session records a different data version, because order can change the folds
+
+#### Scenario: Test data versioned
+- **WHEN** a fitted search scores and promotes on a test set
+- **THEN** the session's run lists the test set as a test dataset input with its digest, alongside the test scores
+
+#### Scenario: Digest covers every row
+- **WHEN** two training sets differ only in a row beyond the first ten thousand
+- **THEN** their data versions differ
 
 ### Requirement: Optional data label and feature schema record
-The system SHALL accept an optional human-readable data label for each session and record it alongside the data version. The system SHALL also record the feature column names and types of each session's data. A change in feature columns between sessions SHALL be recorded but SHALL NOT block the session.
+The system SHALL accept an optional human-readable data label for each session and record it alongside the data version. The system SHALL also record the feature column names and types of the data passed to `fit` when it is a table. A change in feature columns between sessions SHALL be recorded but SHALL NOT block the session.
 
 #### Scenario: Label recorded
-- **WHEN** a session is started with the label `2012-03`
+- **WHEN** a session is fitted with the data label `2012-03`
 - **THEN** the session's record shows both the label `2012-03` and the content-derived data version
 
 #### Scenario: Feature columns change
-- **WHEN** a snapshot adds a feature column that earlier snapshots did not have
+- **WHEN** a session is fitted on a table with a feature column that earlier sessions did not have
 - **THEN** the session runs normally and its record lists the new feature column set
