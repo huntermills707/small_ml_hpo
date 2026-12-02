@@ -2,86 +2,93 @@
 
 ## Purpose
 
-Controls how many trials of a session run at once, what compute each trial reserves, and how trials are placed on the machines of a cluster, so a session can use a cluster without oversubscribing any machine.
+Controls how many trials of a session run at once, what compute each trial reserves, and how trials are placed on the machines of a cluster, so a session can use a cluster without oversubscribing any machine. All settings are search-estimator parameters, stored as given and validated when `fit` is called.
 
 ## ADDED Requirements
 
 ### Requirement: Configurable trial concurrency
-The system SHALL accept a maximum number of concurrent trials, set in the user config or on the command line, with a command-line value overriding the user config. At no time SHALL more trials of a session be running than this number. When unset, the maximum SHALL be 4.
+The search estimator SHALL accept a maximum number of concurrent trials as a constructor parameter, defaulting to 4. At no time SHALL more trials of a session be running than this number.
 
 #### Scenario: Concurrency of two
-- **WHEN** a fresh session runs with a maximum of 2 concurrent trials and a budget of 10
+- **WHEN** a fresh search with `max_concurrent_trials=2` and `n_trials=10` is fitted
 - **THEN** at no point are more than 2 of its trials running at once, and all 10 trials run
 
 #### Scenario: Invalid concurrency
-- **WHEN** a session is started with a maximum of 0 concurrent trials
-- **THEN** the session is rejected with an error stating that it must be at least 1, and nothing is recorded
+- **WHEN** a search with `max_concurrent_trials=0` is fitted
+- **THEN** fitting fails with an error stating that it must be at least 1, and nothing is recorded
 
 ### Requirement: Per-trial resource reservation
-The system SHALL accept, per trial, a whole-number CPU count of at least 1 and an optional memory amount, set in the user config or on the command line. Each trial SHALL reserve exactly these resources while it runs. When unset, a trial SHALL reserve 1 CPU and no memory.
+The search estimator SHALL accept per-trial resources as a constructor parameter holding a whole-number CPU count of at least 1 and an optional memory amount, given in bytes or as a size string. Each trial SHALL reserve exactly these resources while it runs. When the parameter is not set, a trial SHALL reserve 1 CPU and no memory. Validation SHALL happen when `fit` is called, and the parameter's value SHALL remain as the user gave it.
 
 #### Scenario: Trial reserves CPUs and memory
-- **WHEN** a session runs with 2 CPUs and 4 GiB of memory per trial
-- **THEN** each running trial holds a reservation of 2 CPUs and 4 GiB of memory, and the cluster does not start another trial on a node lacking that much free capacity
-
-#### Scenario: Memory given as a size
-- **WHEN** the command line sets memory per trial to `4GiB`
-- **THEN** each trial reserves 4294967296 bytes of memory
+- **WHEN** a search with `resources_per_trial={"cpu": 2, "memory": "4GiB"}` is fitted
+- **THEN** each running trial holds a reservation of 2 CPUs and 4294967296 bytes of memory, the cluster does not start another trial on a node lacking that much free capacity, and `get_params()` still returns `{"cpu": 2, "memory": "4GiB"}`
 
 #### Scenario: Invalid resources
-- **WHEN** a session is started with 0 CPUs per trial, a fractional CPU count such as 1.5, a negative memory amount, or an unparseable memory size
-- **THEN** the session is rejected with an error naming the invalid value, and nothing is recorded
+- **WHEN** a search is fitted with 0 CPUs per trial, a fractional CPU count such as 1.5, a negative memory amount, an unparseable memory size, or an unknown key such as `cpus`
+- **THEN** fitting fails with an error naming the invalid key or value, and nothing is recorded
 
 ### Requirement: CPU-only reservations
-The system SHALL reject any per-trial reservation of GPUs or of resources other than CPU and memory.
+The system SHALL reject any per-trial reservation of GPUs or of resources other than CPU and memory when `fit` is called.
 
 #### Scenario: GPU requested
-- **WHEN** the user config's per-trial resources include a GPU count
-- **THEN** the session is rejected with an error stating that only CPU and memory are supported, and nothing is recorded
+- **WHEN** a search with `resources_per_trial={"cpu": 1, "gpu": 1}` is fitted
+- **THEN** fitting fails with an error stating that only CPU and memory are supported, and nothing is recorded
 
 ### Requirement: One node per trial, trials across nodes
 Each trial SHALL run entirely on a single node of the cluster. Concurrent trials SHALL be placed on any node with enough free reserved capacity, so that a session uses more than one node when one node cannot hold all its concurrent trials.
 
 #### Scenario: Trials spread over two nodes
-- **WHEN** a session runs on a cluster of two nodes with 2 CPUs each, with 2 CPUs per trial and a maximum of 2 concurrent trials
+- **WHEN** a search runs on a cluster of two nodes with 2 CPUs each, with `resources_per_trial={"cpu": 2}` and `max_concurrent_trials=2`
 - **THEN** two trials run at the same time, one on each node, and neither trial uses resources on the other node
 
 ### Requirement: Training threads match reserved CPUs
-Each trial's model training, and every model trained during promotion (training-length runs and refits), SHALL use as many threads as the per-trial CPU count. A thread count set explicitly in the fixed model parameters SHALL take precedence.
+Native thread pools (OpenMP and BLAS) used to train a trial's model SHALL be limited to the per-trial CPU count. The best estimator's refit and the models trained during promotion SHALL NOT be limited by it. The system SHALL NOT change the estimator's parameters to achieve this, and a thread count set explicitly on the estimator SHALL take precedence.
 
 #### Scenario: Threads follow reservation
-- **WHEN** a session runs with 3 CPUs per trial and the fixed parameters set no thread count
-- **THEN** every trial and every model trained during promotion uses 3 threads
+- **WHEN** a search with `resources_per_trial={"cpu": 3}` and an estimator that sets no thread count is fitted and promoted
+- **THEN** every trial uses at most 3 native threads, the best estimator's refit and the promotion refits are not limited to 3, and the best estimator's parameters equal the best config with no thread setting added
 
 #### Scenario: Explicit thread count kept
-- **WHEN** the fixed parameters set 1 thread and the session reserves 3 CPUs per trial
+- **WHEN** the estimator sets its own thread count to 1 and the search reserves 3 CPUs per trial
 - **THEN** every trial trains with 1 thread
 
 ### Requirement: Cluster selection
-The system SHALL accept an optional cluster address, set in the user config, on the command line, or through the tuning engine's standard address environment variable (`RAY_ADDRESS`). When none of these gives an address, the session SHALL run on a cluster local to the machine that starts it. The session SHALL run from a machine that is part of the cluster; remote-client addresses (`ray://`) SHALL be rejected.
+The search estimator SHALL accept an optional cluster address. `fit` SHALL use the process's existing connection to the tuning engine if there is one; otherwise it SHALL connect to the address parameter, else `RAY_ADDRESS`, else start a local cluster. Remote-client addresses (`ray://`) SHALL be rejected when `fit` is called, before anything is recorded.
 
 #### Scenario: Joining an existing cluster
-- **WHEN** a session is started with cluster address `auto` on a machine that is part of a running cluster
+- **WHEN** a search with `ray_address="auto"` is fitted on a machine that is part of a running cluster, in a process with no existing connection
 - **THEN** its trials run on that cluster's nodes
 
 #### Scenario: Address from the environment
-- **WHEN** no cluster address is configured and `RAY_ADDRESS` names a running cluster that this machine belongs to
+- **WHEN** no cluster address is set on the search and `RAY_ADDRESS` names a running cluster that this machine belongs to
 - **THEN** the session runs its trials on that cluster
 
+#### Scenario: Existing connection used
+- **WHEN** the user has connected to a cluster with their own options before calling `fit`
+- **THEN** the session runs its trials over that connection, and the parent run records that cluster's address
+
 #### Scenario: Remote client address rejected
-- **WHEN** a session is started with cluster address `ray://head:10001`
-- **THEN** the session is rejected with an error suggesting running on a cluster node or submitting the session as a cluster job, and nothing is recorded
+- **WHEN** a search with `ray_address="ray://head:10001"` is fitted
+- **THEN** fitting fails with an error suggesting running on a cluster node or submitting the script as a cluster job, and nothing is recorded
 
 ### Requirement: Infeasible reservations rejected before anything is recorded
-Before the session records anything, the system SHALL check that at least one live node can fit one trial's CPU and memory reservation. If none can, the session SHALL be rejected with an error stating the request and the largest node's capacity.
+Before the session records anything, `fit` SHALL check that at least one live node can fit one trial's CPU and memory reservation. If none can, `fit` SHALL fail with an error stating the request and the largest node's capacity.
 
 #### Scenario: Request larger than any node
-- **WHEN** every node has 8 CPUs and a session requests 16 CPUs per trial
-- **THEN** the session is rejected with an error naming 16 requested CPUs and 8 available on the largest node, and no parent run is created
+- **WHEN** every node has 8 CPUs and a search with `resources_per_trial={"cpu": 16}` is fitted
+- **THEN** fitting fails promptly with an error naming 16 requested CPUs and 8 available on the largest node, and no experiment or parent run is created
 
 ### Requirement: Resources recorded
-The parent run SHALL record the maximum concurrent trials, the per-trial CPU count and memory, and the cluster address used. Each child run SHALL record the node it ran on.
+The parent run SHALL record the maximum concurrent trials, the resolved per-trial CPU count and memory, and the cluster address used. Each child run SHALL record the node it ran on.
 
 #### Scenario: Placement visible after a session
 - **WHEN** a session ran trials on two different nodes
 - **THEN** its parent run records the concurrency and per-trial resources, and each child run records the node that trial ran on
+
+### Requirement: Shared trial storage warning
+When more than one live node is present and the trial-results storage is unset or local, `fit` SHALL emit a warning and record it on the parent run, and SHALL continue the session.
+
+#### Scenario: Two nodes with local trial storage
+- **WHEN** a search with no trial-results storage set is fitted on a cluster with two live nodes
+- **THEN** a warning about non-shared trial storage is emitted and recorded on the parent run, and the session completes

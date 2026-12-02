@@ -1,25 +1,26 @@
 # Tasks
 
-## 1. Settings and validation
+## 1. Parameters and validation
 
-- [ ] 1.1 Add `max_concurrent_trials` (default 4), `resources_per_trial` (default `{"cpu": 1}`) and `ray_address` (default None) to `UserConfig`/`from_module`, rejecting keys other than `cpu`/`memory` (GPU included), `cpu` that is not a whole number ≥ 1 (e.g. 0 or 1.5), negative memory, and concurrency below 1; verify with `tests/test_config.py` cases for each rejection and for the defaults
-- [ ] 1.2 Add a size parser (`512MB`, `4GB`, `4GiB`, plain bytes; invalid strings raise) and the CLI flags `--max-concurrent-trials`, `--cpus-per-trial`, `--memory-per-trial` and `--ray-address`, overriding config key by key; verify with `tests/test_cli.py` cases including `4GiB` → 4294967296
+- [ ] 1.1 Add a size parser to a new `src/hpo_template/cluster.py` (`512MB`, `4GB`, `4GiB`, plain integers; invalid strings raise naming the value); verify with unit tests including `4GiB` → 4294967296, `4GB` → 4000000000 and `"4 gigs"` raising
+- [ ] 1.2 Tighten `resources_per_trial` validation in `_validate_parameters` (keys `cpu`/`memory` only, the CPU-only error for `gpu`, `cpu` an `int` ≥ 1 with `bool` rejected, memory an `int` ≥ 0 or a size string) and resolve it into a private dict (default `{"cpu": 1}`) without mutating the parameter; verify with `tests/test_search.py` cases for each rejection (no experiment created) and that `get_params()["resources_per_trial"]` is unchanged after fitting with `{"cpu": 1, "memory": "1GiB"}`
+- [ ] 1.3 Add `ray_address` (`str | None`, default `None`) to `HPOSearchCV.__init__` with a docstring entry, rejecting `ray://` in `_validate_parameters`; verify with tests that `clone` preserves it and that `ray_address="ray://head:10001"` fails before anything is recorded
 
 ## 2. Cluster connection and feasibility
 
-- [ ] 2.1 Create `src/hpo_template/cluster.py` with `connect(ray_address)`: reuse an existing connection, reject `ray://` addresses (from the argument or `RAY_ADDRESS`), start local Ray when no address is set, and pass `py_modules=[hpo_template]` when an address is set (argument first, else `RAY_ADDRESS`); verify with tests (monkeypatched `ray.init`) for the reuse path, the `ray://` rejection, the `RAY_ADDRESS` fallback, and the runtime_env passed
-- [ ] 2.2 Implement the feasibility check against alive nodes' totals, with an error naming the request and the largest node; verify with a unit test on fake `ray.nodes()` output and a session test that an oversized request creates no parent run
-- [ ] 2.3 Call connect + feasibility in `session.run` after validation (and after the storage preflight if present), before `ensure_experiment`; verify that a rejected session leaves no experiment in the tracking store, and that the existing session tests still pass
+- [ ] 2.1 Implement `cluster.connect(ray_address)`: reuse an existing connection, else the parameter, else `RAY_ADDRESS` (rejecting `ray://` from the environment), local `ray.init()` when no address is set, and `py_modules=[hpo_template]` only when connecting to an address; verify with tests (monkeypatched `ray.init`/`ray.is_initialized`) for the reuse path, parameter-over-environment precedence, the `RAY_ADDRESS` fallback and its `ray://` rejection, and the `runtime_env` passed
+- [ ] 2.2 Implement the feasibility check against alive nodes' totals, with an error naming the request and the largest node; verify with a unit test on fake `ray.nodes()` output and a search test that `resources_per_trial={"cpu": 10_000}` fails promptly with no parent run created
+- [ ] 2.3 Call connect + feasibility in `fit` after `_validate_parameters` (including the storage checks) and before `ensure_experiment`; verify that a rejected `fit` leaves no experiment in the tracking store, and that the existing search tests still pass
 
-## 3. Trial placement and threads
+## 3. Placement and threads
 
-- [ ] 3.1 Wrap the trainable with `tune.with_resources` using a single-bundle `PlacementGroupFactory` built from `resources_per_trial`, and pass `max_concurrent_trials` to the existing limiters; verify with a tuning test (concurrency 2, budget 6) whose recorded trial start/end times never overlap more than 2
-- [ ] 3.2 Inject `num_threads = cpu` into trial params and into both promotion fits (`determine_training_length` and `refit`) unless `fixed_params` sets it or an alias; verify with tests that inspect the params passed to `lgb.train` (monkeypatched) in all three places, for both cases
-- [ ] 3.3 Add a `slow`-marked test using `ray.cluster_utils.Cluster` with two 2-CPU nodes, 2 CPUs per trial and concurrency 2, asserting the trials ran on two distinct nodes; verify it passes locally and in CI
+- [ ] 3.1 Pass the resolved resources to `tune.with_resources` in `tuning.run_tuning` (always, so the default reserves 1 CPU explicitly); verify with the existing concurrency test (concurrency 2, 6 trials, overlap never above 2) and a tuning test that a trial's reservation equals the resolved dict
+- [ ] 3.2 Wrap the trial fit in `trainable.run_trial` with `threadpool_limits(limits=cpu)`, leaving the `best_estimator_` refit and the `promote` fits unlimited; verify with a probe estimator that records the OpenMP thread limit seen in `fit` (via `threadpoolctl.threadpool_info()`): 2 in trials under `{"cpu": 2}`, and the driver's unlimited value in the best-estimator and promotion refits; and that `best_estimator_.get_params()` contains no injected thread setting
+- [ ] 3.3 Add a `slow`-marked test using `ray.cluster_utils.Cluster` with two 2-CPU nodes, `resources_per_trial={"cpu": 2}` and `max_concurrent_trials=2`, asserting the trials ran on two distinct nodes; verify it passes locally and in CI
 
 ## 4. Recording and docs
 
-- [ ] 4.1 Log `max_concurrent_trials`, `cpus_per_trial`, `memory_per_trial` and `ray_address` on the parent run, and tag each child run with `hpo.node_ip` from its recorded results; verify with a tracking test reading the params and tags back
-- [ ] 4.2 Set the `hpo.warning` parent tag and print a warning when more than one node is alive and the trial-results storage is local or unset; verify with a test on a faked two-node `ray.nodes()`
-- [ ] 4.3 Document the settings in `user_config.py` and the README (cluster usage, same environment on every node, shared storage, the thread-count behavior change); verify the README local example runs with `--max-concurrent-trials 2 --cpus-per-trial 1`
+- [ ] 4.1 Add `max_concurrent_trials`, the resolved `resources_per_trial` (canonical JSON) and `ray_address` (`local` or the connected address) to `ParentRunInfo` and log them in `open_parent`, and tag each child run with `hpo.node_ip` from its recorded results in `tag_child_runs`; verify with a tracking test reading the params and tags back
+- [ ] 4.2 Emit a `UserWarning` and set the `hpo.warning` parent tag when more than one node is alive and `storage_path` is unset or local; verify with a test on a faked two-node `ray.nodes()` using `pytest.warns`
+- [ ] 4.3 Add a README "Concurrency and clusters" section: the three parameters, the local example, joining a cluster (`ray start` on each node, then `ray_address="auto"` or `ray job submit`), calling `ray.init(...)` yourself for custom options, the same environment and user modules on every node, shared `storage_path` and `tracking_uri`, sizing `n_jobs`, and that refits use the whole driver machine; verify with a test running the README local example with `max_concurrent_trials=2, resources_per_trial={"cpu": 1}`
 - [ ] 4.4 Run `uv run pytest -q` and the demo; verify both pass
