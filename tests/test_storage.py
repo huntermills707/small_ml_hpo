@@ -179,3 +179,17 @@ def test_normalize_location_keeps_file_uri_server():
     assert a != b  # shares on different hosts stay distinct
     assert "server-a" in a and "server-b" in b
     assert storage.normalize_location(a) == a  # stable round trip
+
+
+def test_normalize_location_keeps_mlflow_artifacts_form():
+    # MLflow's authority-free served-artifact location must not be treated
+    # as a local path.
+    assert storage.normalize_location("mlflow-artifacts:/1") == \
+        "mlflow-artifacts:/1"
+
+
+def test_mlflow_artifacts_scheme_needs_registration(registry):
+    with pytest.raises(ValueError, match="mlflow-artifacts"):
+        storage.check("mlflow-artifacts:/1", None)
+    storage.register_backend(storage.StorageBackend("mlflow-artifacts"))
+    storage.check("mlflow-artifacts:/1", None)

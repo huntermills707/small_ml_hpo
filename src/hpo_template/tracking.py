@@ -86,8 +86,12 @@ def ensure_experiment(client: Any, name: str,
     experiment = client.get_experiment_by_name(name)
     if experiment is None:
         if artifact_location is not None:
+            # A plain local path goes to MLflow as an absolute file: URI:
+            # MLflow rejects locations that collide with its own scheme
+            # prefixes (e.g. a POSIX directory named "runs:v1").
             return client.create_experiment(
-                name, artifact_location=artifact_location
+                name,
+                artifact_location=storage.normalize_location(artifact_location),
             )
         return client.create_experiment(name)
     if artifact_location is not None:

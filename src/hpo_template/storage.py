@@ -40,11 +40,16 @@ def register_backend(backend: StorageBackend) -> None:
 def _parse(uri: str):
     """Split ``uri``, returning (scheme, parsed); scheme None means local.
 
-    Only ``scheme://...`` and ``file:...`` values are URIs. Everything else
-    is a plain local path (including Windows drive paths, and POSIX names
-    containing ``?`` or ``:``), like a ``file:`` URI.
+    Only ``scheme://...``, ``file:...`` and ``mlflow-artifacts:...`` values
+    are URIs. Everything else is a plain local path (including Windows drive
+    paths, and POSIX names containing ``?`` or ``:``), like a ``file:`` URI.
+    ``mlflow-artifacts:`` is MLflow's authority-free served-artifact form
+    (e.g. ``mlflow-artifacts:/1``), which an experiment can report as its
+    location.
     """
-    if "://" not in uri and not uri.lower().startswith("file:"):
+    if "://" not in uri and not uri.lower().startswith(
+        ("file:", "mlflow-artifacts:")
+    ):
         return None, SplitResult("", "", uri, "", "")
     parsed = urlsplit(uri)
     scheme = parsed.scheme.lower()

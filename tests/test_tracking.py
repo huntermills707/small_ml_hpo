@@ -425,3 +425,17 @@ def test_ensure_experiment_mismatched_location_rejected(client, tmp_path):
 def test_ensure_experiment_none_accepts_any_existing_location(client, tmp_path):
     exp_id = tracking.ensure_experiment(client, "loc_exp", str(tmp_path / "a"))
     assert tracking.ensure_experiment(client, "loc_exp") == exp_id
+
+
+def test_ensure_experiment_converts_plain_local_path_to_file_uri(
+    client, tmp_path, monkeypatch
+):
+    # A plain POSIX path whose first segment collides with an MLflow scheme
+    # prefix ("runs:") must not reach MLflow verbatim.
+    monkeypatch.chdir(tmp_path)
+    exp_id = tracking.ensure_experiment(client, "runs_prefix", "runs:v1/x")
+    location = client.get_experiment_by_name("runs_prefix").artifact_location
+    assert location.startswith("file://")
+    # the same plain path still matches the created experiment
+    assert tracking.ensure_experiment(client, "runs_prefix", "runs:v1/x") == \
+        exp_id
