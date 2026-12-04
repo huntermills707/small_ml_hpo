@@ -145,3 +145,18 @@ def test_relative_ray_storage_rejected(monkeypatch):
 def test_absolute_local_ray_storage_accepted(monkeypatch, tmp_path):
     monkeypatch.setenv("RAY_STORAGE", str(tmp_path / "results"))
     storage.check(None, None)
+
+
+def test_normalize_location_preserves_root_path():
+    assert storage.normalize_location("/") == "file:///"
+    assert storage.normalize_location("file:///") == "file:///"
+    assert storage.normalize_location("file:///data/hpo/") == \
+        "file:///data/hpo"
+
+
+def test_absolutize_local_resolves_relative_file_uri(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    resolved = storage.absolutize_local("file:relative/results")
+    assert resolved == (tmp_path / "relative" / "results").as_uri()
+    # absolute file URIs stay unchanged
+    assert storage.absolutize_local("file:///data/x") == "file:///data/x"

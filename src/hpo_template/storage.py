@@ -14,7 +14,8 @@ import importlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
+from urllib.parse import SplitResult, urlsplit, urlunsplit
+from urllib.request import url2pathname
 
 
 @dataclass(frozen=True)
@@ -72,23 +73,29 @@ def normalize_location(uri: str) -> str:
     """
     scheme, parsed = _parse(uri)
     if scheme is None or scheme == "file":
-        # unquote: as_uri() re-encodes, so a percent-encoded file URI must
-        # be decoded first or it would be encoded a second time.
-        path = unquote(parsed.path) if scheme == "file" else uri
-        return Path(os.path.abspath(path)).as_uri().rstrip("/")
+        # url2pathname unquotes (as_uri() re-encodes, so a percent-encoded
+        # file URI must be decoded first) and, on Windows, drops the slash
+        # before the drive letter in file:///C:/... URIs.
+        path = url2pathname(parsed.path) if scheme == "file" else uri
+        return Path(os.path.abspath(path)).as_uri()
     return uri.rstrip("/")
 
 
 def absolutize_local(path: str) -> str:
-    """Make a local storage path absolute; leave URIs unchanged.
+    """Make a local storage path absolute; leave remote URIs unchanged.
 
     Ray resolves the trial-results path through ``pyarrow.fs.from_uri``,
     which requires an absolute local path; a relative ``storage_path``
-    would otherwise fail when tuning starts.
+    (plain or a relative ``file:`` URI) would otherwise fail when tuning
+    starts.
     """
-    scheme, _ = _parse(path)
+    scheme, parsed = _parse(path)
     if scheme is None:
         return os.path.abspath(path)
+    if scheme == "file":
+        local = url2pathname(parsed.path)
+        if not os.path.isabs(local):
+            return Path(os.path.abspath(local)).as_uri()
     return path
 
 
