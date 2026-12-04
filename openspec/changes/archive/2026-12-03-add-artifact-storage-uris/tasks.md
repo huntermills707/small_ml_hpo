@@ -1,0 +1,24 @@
+# Tasks
+
+## 1. Parameters
+
+- [x] 1.1 Add `artifact_location` and `storage_path` (`str | None`, default `None`) to `HPOSearchCV.__init__`, stored verbatim, with class docstring entries; verify with `tests/test_search.py` cases that `get_params()` includes both, `clone` preserves them, and constructing with `ftp2://x` does not raise
+
+## 2. Backend registry and checks
+
+- [x] 2.1 Create `src/hpo_template/storage.py` with `StorageBackend`, `register_backend` (re-registering a scheme replaces it) and the built-in local backend (plain paths and `file:`, both parameters); verify with unit tests that local paths and `file:` URIs pass with nothing registered, and that registering a fake scheme makes it pass and re-registering replaces it (tests restore the registry afterwards)
+- [x] 2.2 Implement `storage.check(artifact_location, storage_path)` (checking `RAY_STORAGE` as the trial-results storage when `storage_path` is `None`) and `storage.redact(uri)` (drops user info and query string): scheme parsing, rejection of URIs with user info or query strings for any scheme (without echoing them), unregistered schemes (naming the scheme and `register_backend`), schemes not allowed for the parameter, and the `client_module` import check naming `package`; verify with unit tests for each rejection, using fake registered schemes (one with a nonexistent client module, one restricted to `artifact_location`), that the secret is absent from the credentials error, that a credential-bearing `RAY_STORAGE` (monkeypatched) is rejected naming `RAY_STORAGE` without echoing it and with no Ray INFO log of it (`caplog`), and that `redact` strips user info and query strings
+- [x] 2.3 Call the check from `_validate_parameters`; verify with a search test that a rejected `fit` leaves the tracking store with no experiment and no runs
+- [x] 2.4 Extend `tracking.ensure_experiment` with `artifact_location`: pass it to `create_experiment` only when set, and for an existing experiment compare normalized locations and raise on a mismatch, showing the existing location redacted; verify with tests that the same location (given once as a relative path and once as a `file:` URI) is accepted, a different location is rejected with no parent run created, and `None` accepts any existing experiment
+
+## 3. Wiring and recording
+
+- [x] 3.1 Pass `artifact_location` from `fit` to `ensure_experiment`; verify with a test that `trials.jsonl` from `fit` and the `model/` artifacts from `promote` land under a configured temp-dir location
+- [x] 3.2 Pass `storage_path` into the `tune.RunConfig` built by `tracking.mlflow_run_config` only when set; verify with a test that trial result directories appear under the configured temp dir
+- [x] 3.3 Add both resolved locations to `ParentRunInfo` and log them as `artifact_location` (read back from the experiment, normalized to an absolute `file:` URI for local paths, and redacted) and `storage_path` (from `tracking.resolve_storage_path`, which reads a throwaway `tune.RunConfig`'s resolved `storage_path`, so `RAY_STORAGE` and Ray's default are honored) params in `open_parent`; verify with tests reading both params back, asserting `artifact_location` is exactly `file://<abs temp dir>` when a plain absolute path was configured, for the configured case, the default case, and the default case with `RAY_STORAGE` set to a temp dir (monkeypatched)
+- [x] 3.4 Verify that a warm search reads its parent's `trials.jsonl` from a non-default artifact location (two searches sharing a tracking store and a temp-dir location, the second with `parents=[s1.parent_run_id_]`)
+
+## 4. Docs
+
+- [x] 4.1 Add a README "Shared storage" section: the local-only limitation up front (shared storage means a mount at the same path on every machine), both parameters with local/shared-mount examples, registering a remote backend with S3 as the worked example (`register_backend(StorageBackend("s3", client_module="boto3", package="boto3"))` before `fit`), pointers to the client packages for `gs`, `wasbs`, `abfss` and `mlflow-artifacts`, a note that remote backends are an unsupported, untested extension point and a smoke test is advised before large runs, that Ray only resolves `pyarrow.fs` schemes for `storage_path`, that `RAY_STORAGE` is checked like `storage_path`, credentials via the environment, an experiment's location being fixed when it is created (use a new `experiment_name` to switch), and that multiple machines also need a shared `tracking_uri`; verify with a test that runs the README local example against temp-dir paths
+- [x] 4.2 Run the full suite (`uv run pytest -q`) and the demo unchanged (no storage parameters); verify both pass with the same storage destinations and the same data versions as before (the parent run gains only the two new params), and that `pyproject.toml` and `uv.lock` are unchanged

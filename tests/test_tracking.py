@@ -395,3 +395,33 @@ def test_unjsonable_scorer_kwarg_marks_incomplete_without_raising():
     text, complete = tracking.describe_scorer(scorer)
     assert not complete
     json.loads(text)  # still valid JSON
+
+
+# --- artifact location of an existing experiment (task 2.4) ----------------------
+
+def test_ensure_experiment_same_location_relative_path_and_file_uri(
+    client, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    exp_id = tracking.ensure_experiment(client, "loc_exp", "artifacts")
+    again = tracking.ensure_experiment(
+        client, "loc_exp", (tmp_path / "artifacts").as_uri()
+    )
+    assert again == exp_id
+
+
+def test_ensure_experiment_mismatched_location_rejected(client, tmp_path):
+    tracking.ensure_experiment(client, "loc_exp", str(tmp_path / "a"))
+    with pytest.raises(ValueError, match="experiment_name") as exc:
+        tracking.ensure_experiment(client, "loc_exp", str(tmp_path / "b"))
+    message = str(exc.value)
+    assert str(tmp_path / "a") in message  # names both locations
+    assert str(tmp_path / "b") in message
+    # Nothing was recorded: no parent run exists.
+    exp = client.get_experiment_by_name("loc_exp")
+    assert client.search_runs([exp.experiment_id]) == []
+
+
+def test_ensure_experiment_none_accepts_any_existing_location(client, tmp_path):
+    exp_id = tracking.ensure_experiment(client, "loc_exp", str(tmp_path / "a"))
+    assert tracking.ensure_experiment(client, "loc_exp") == exp_id

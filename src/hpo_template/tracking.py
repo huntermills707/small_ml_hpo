@@ -35,6 +35,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from hpo_template import storage
 from hpo_template.seeds import SessionMeta, TrialRow, canonical_config
 from hpo_template.space import parse_space_definition
 
@@ -73,10 +74,33 @@ def make_client(tracking_uri: str):
     return MlflowClient(tracking_uri=tracking_uri)
 
 
-def ensure_experiment(client: Any, name: str) -> str:
+def ensure_experiment(client: Any, name: str,
+                      artifact_location: str | None = None) -> str:
+    """The experiment's ID, creating it if needed (design D5).
+
+    An experiment's artifact location is fixed when it is created: an
+    existing experiment must match a requested ``artifact_location`` (after
+    normalizing local paths to absolute ``file:`` URIs), or the session is
+    rejected before anything is recorded.
+    """
     experiment = client.get_experiment_by_name(name)
     if experiment is None:
+        if artifact_location is not None:
+            return client.create_experiment(
+                name, artifact_location=artifact_location
+            )
         return client.create_experiment(name)
+    if artifact_location is not None:
+        existing = experiment.artifact_location
+        if storage.normalize_location(existing) != \
+                storage.normalize_location(artifact_location):
+            raise ValueError(
+                f"experiment '{name}' already exists with artifact location "
+                f"'{storage.redact(existing)}', which differs from "
+                f"artifact_location '{storage.redact(artifact_location)}'; "
+                "an experiment's location is fixed when it is created, so "
+                "use a new experiment_name to store artifacts elsewhere"
+            )
     return experiment.experiment_id
 
 
@@ -251,6 +275,8 @@ class ParentRunInfo:
     data_version: str
     data_label: str | None = None
     feature_schema: dict[str, str] | None = None
+    artifact_location: str = ""  # resolved, normalized, redacted
+    storage_path: str = ""  # resolved by Ray (RAY_STORAGE/default honored)
 
 
 def open_parent(client: Any, experiment_id: str, info: ParentRunInfo) -> str:
@@ -295,6 +321,8 @@ def open_parent(client: Any, experiment_id: str, info: ParentRunInfo) -> str:
         client.log_param(run_id, "refit_random_state", info.refit_random_state)
         client.log_param(run_id, "space_fingerprint", info.space_fingerprint)
         client.log_param(run_id, "data_version", info.data_version)
+        client.log_param(run_id, "artifact_location", info.artifact_location)
+        client.log_param(run_id, "storage_path", info.storage_path)
         if info.data_label is not None:
             client.log_param(run_id, "data_label", info.data_label)
     except BaseException as exc:
@@ -346,8 +374,20 @@ def log_test_score(
     client.set_tag(run_id, "scorer", scorer_description)
 
 
+def resolve_storage_path(storage_path: str | None) -> str:
+    """Ray's resolved trial-results location (design D7).
+
+    A throwaway ``RunConfig`` resolves the default exactly as the tuning
+    engine will (``RAY_STORAGE``, else ``~/ray_results``), so the parent run
+    records the real destination rather than a hard-coded guess.
+    """
+    from ray import tune
+
+    return tune.RunConfig(storage_path=storage_path).storage_path
+
+
 def mlflow_run_config(tracking_uri: str, experiment_name: str, parent_run_id: str,
-                      verbose: int = 0) -> Any:
+                      verbose: int = 0, storage_path: str | None = None) -> Any:
     """RunConfig with the MLflowLoggerCallback that creates nested child runs."""
     from ray import tune
     from ray.air.integrations.mlflow import MLflowLoggerCallback
@@ -366,7 +406,11 @@ def mlflow_run_config(tracking_uri: str, experiment_name: str, parent_run_id: st
             PARENT_ROLE_TAG: "trial",
         },
     )
-    return tune.RunConfig(verbose=verbose, callbacks=[callback])
+    kwargs: dict[str, Any] = {}
+    if storage_path is not None:
+        # Unset means omit, so Ray keeps its own default (design D4).
+        kwargs["storage_path"] = storage_path
+    return tune.RunConfig(verbose=verbose, callbacks=[callback], **kwargs)
 
 
 def child_runs(client: Any, parent_run_id: str) -> list[Any]:

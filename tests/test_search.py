@@ -628,3 +628,94 @@ def test_invalid_trial_resources_rejected_before_recording(tmp_path):
         make_search(tmp_path, resources_per_trial={"cpu": -1}).fit(*make_data())
     client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
     assert client.get_experiment_by_name("test_search") is None
+
+
+# --- storage locations (artifact-storage spec) ---------------------------------
+
+def test_storage_parameters_clone_and_get_params(tmp_path):
+    search = make_search(tmp_path, artifact_location="/shared/hpo",
+                         storage_path="file:///shared/ray")
+    params = search.get_params(deep=False)
+    assert params["artifact_location"] == "/shared/hpo"
+    assert params["storage_path"] == "file:///shared/ray"
+    cloned = clone(search)
+    assert cloned.artifact_location == "/shared/hpo"
+    assert cloned.storage_path == "file:///shared/ray"
+    # Construction stores the value verbatim; validation happens in fit.
+    make_search(tmp_path, artifact_location="ftp2://x")
+
+
+def test_rejected_storage_leaves_nothing_recorded(tmp_path):
+    search = make_search(tmp_path, artifact_location="gs://bucket/hpo")
+    with pytest.raises(ValueError, match="gs"):
+        search.fit(*make_data())
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+def test_artifacts_land_under_configured_location(tmp_path):
+    X, y = make_data()
+    location = tmp_path / "artifacts"
+    s = make_search(tmp_path, artifact_location=str(location),
+                    model_name="storage_champion").fit(X, y)
+    run_artifacts = location / s.parent_run_id_ / "artifacts"
+    assert (run_artifacts / "trials.jsonl").is_file()
+    s.promote(X, y)
+    assert (run_artifacts / "model").is_dir()
+
+
+def test_trial_results_under_configured_storage_path(tmp_path):
+    X, y = make_data()
+    results = tmp_path / "ray-results"
+    make_search(tmp_path, storage_path=str(results)).fit(X, y)
+    assert list(results.rglob("params.json"))  # per-trial result dirs
+
+
+def test_parent_run_records_configured_storage_locations(tmp_path):
+    X, y = make_data()
+    location = tmp_path / "artifacts"
+    results = tmp_path / "ray-results"
+    s = make_search(tmp_path, artifact_location=str(location),
+                    storage_path=str(results)).fit(X, y)
+    p = s._client.get_run(s.parent_run_id_).data.params
+    assert p["artifact_location"] == location.as_uri()  # file://<abs dir>
+    assert p["storage_path"] == str(results)
+
+
+def test_parent_run_records_default_storage_locations(tmp_path, monkeypatch):
+    monkeypatch.delenv("RAY_STORAGE", raising=False)
+    X, y = make_data()
+    s = make_search(tmp_path).fit(X, y)
+    p = s._client.get_run(s.parent_run_id_).data.params
+    assert p["artifact_location"].startswith("file://")
+    assert p["storage_path"] == tracking.resolve_storage_path(None)
+
+
+def test_default_storage_path_honors_ray_storage(tmp_path, monkeypatch):
+    ray_storage = tmp_path / "ray-storage"
+    monkeypatch.setenv("RAY_STORAGE", str(ray_storage))
+    X, y = make_data()
+    s = make_search(tmp_path).fit(X, y)
+    p = s._client.get_run(s.parent_run_id_).data.params
+    assert p["storage_path"] == str(ray_storage)
+
+
+def test_warm_search_reads_parent_table_from_custom_location(tmp_path):
+    X, y = make_data()
+    location = tmp_path / "artifacts"
+    s1 = make_search(tmp_path, artifact_location=str(location)).fit(X, y)
+    s2 = make_search(tmp_path, artifact_location=str(location),
+                     mode="warm", parents=[s1.parent_run_id_],
+                     n_seeds=1, n_trials=2).fit(X, y)
+    assert s2.mode_run_ == "warm"
+    seed_rows = [p for p in s2.cv_results_["seed_source"] if p]
+    assert seed_rows[0]["parent_session_id"] == s1.parent_run_id_
+
+
+def test_relative_storage_path_resolved_before_tuning(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    X, y = make_data()
+    s = make_search(tmp_path, storage_path="ray-results").fit(X, y)
+    p = s._client.get_run(s.parent_run_id_).data.params
+    assert p["storage_path"] == str(tmp_path / "ray-results")
+    assert list((tmp_path / "ray-results").rglob("params.json"))

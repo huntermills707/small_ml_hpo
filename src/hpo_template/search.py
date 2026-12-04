@@ -24,7 +24,7 @@ from sklearn.model_selection import check_cv
 from sklearn.utils.metaestimators import available_if
 from sklearn.utils.validation import check_is_fitted
 
-from hpo_template import promotion, tracking
+from hpo_template import promotion, storage, tracking
 from hpo_template import tuning as tuning_mod
 from hpo_template.data import data_digest, feature_schema, log_dataset_input
 from hpo_template.seeds import Candidate, select_seeds
@@ -66,7 +66,20 @@ def _best_estimator_has(attr: str) -> Any:
 
 
 class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
-    """A search estimator running fresh/warm/greedy HPO sessions."""
+    """A search estimator running fresh/warm/greedy HPO sessions.
+
+    Storage parameters (URIs, validated when ``fit`` is called):
+
+    - ``artifact_location``: where MLflow stores the session's artifacts
+      (the trials table, and the models logged by ``promote``). ``None``
+      uses the tracking store's default location.
+    - ``storage_path``: where Ray Tune writes per-trial results. ``None``
+      uses Ray's default (``RAY_STORAGE``, else ``~/ray_results``).
+
+    Plain paths and ``file:`` URIs (local or shared-mount storage) work out
+    of the box; any other scheme needs a backend registered with
+    ``hpo_template.storage.register_backend`` before ``fit``.
+    """
 
     def __init__(
         self,
@@ -98,6 +111,8 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
         promotion_margin: float = 0.0,
         allow_no_baseline: bool = False,
         data_label: str | None = None,
+        artifact_location: str | None = None,
+        storage_path: str | None = None,
         max_concurrent_trials: int = 4,
         resources_per_trial: dict | None = None,
         grace_period: int = 10,
@@ -128,6 +143,8 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
         self.promotion_margin = promotion_margin
         self.allow_no_baseline = allow_no_baseline
         self.data_label = data_label
+        self.artifact_location = artifact_location
+        self.storage_path = storage_path
         self.max_concurrent_trials = max_concurrent_trials
         self.resources_per_trial = resources_per_trial
         self.grace_period = grace_period
@@ -239,6 +256,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
                         f"resources_per_trial['{resource}'] must be a "
                         f"positive number, got {amount!r}"
                     )
+        storage.check(self.artifact_location, self.storage_path)
 
     def _validate_pruning(self, cv_: Any, X: Any, y: Any, groups: Any) -> None:
         if not self.enable_pruning:
@@ -295,7 +313,19 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
 
         tracking_uri = _resolve_tracking_uri(self.tracking_uri)
         client = tracking.make_client(tracking_uri)
-        experiment_id = tracking.ensure_experiment(client, self.experiment_name)
+        experiment_id = tracking.ensure_experiment(
+            client, self.experiment_name, self.artifact_location
+        )
+        resolved_artifact_location = storage.redact(storage.normalize_location(
+            client.get_experiment(experiment_id).artifact_location
+        ))
+        # Ray needs an absolute local path; resolve it once so the recorded
+        # location and the tuning config name the same destination.
+        storage_path = (
+            storage.absolutize_local(self.storage_path)
+            if self.storage_path is not None else None
+        )
+        resolved_storage_path = tracking.resolve_storage_path(storage_path)
 
         # 3. Parent run first (design D2); everything below is recorded.
         info = tracking.ParentRunInfo(
@@ -322,6 +352,8 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
             data_version=version,
             data_label=self.data_label,
             feature_schema=feature_schema(X),
+            artifact_location=resolved_artifact_location,
+            storage_path=resolved_storage_path,
         )
         parent_id = tracking.open_parent(client, experiment_id, info)
         try:
@@ -348,6 +380,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
             run_config = tracking.mlflow_run_config(
                 tracking_uri, self.experiment_name, parent_id,
                 verbose=self.verbose if isinstance(self.verbose, int) else 0,
+                storage_path=storage_path,
             )
             _, recorder = tuning_mod.run_tuning(
                 mode_run=mode_run,
