@@ -1,6 +1,7 @@
 """Tests for storage.py (tasks 2.1-2.2, specs/artifact-storage)."""
 
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -124,3 +125,23 @@ def test_absolutize_local(monkeypatch, tmp_path):
     assert storage.absolutize_local("/abs/path") == "/abs/path"
     assert storage.absolutize_local("s3://bucket/x") == "s3://bucket/x"
     assert storage.absolutize_local("file:///data/x") == "file:///data/x"
+
+
+def test_local_paths_with_query_or_colon_are_paths(tmp_path):
+    # Valid POSIX names, not URIs: no credentials or scheme errors.
+    storage.check("/mnt/hpo?run=1", "runs:v1/x")
+    assert storage.redact("/mnt/hpo?run=1") == "/mnt/hpo?run=1"
+    assert storage.normalize_location("/mnt/hpo?run=1") == \
+        Path("/mnt/hpo?run=1").as_uri()
+    assert storage.absolutize_local("runs:v1/x").endswith("runs:v1/x")
+
+
+def test_relative_ray_storage_rejected(monkeypatch):
+    monkeypatch.setenv("RAY_STORAGE", "relative/results")
+    with pytest.raises(ValueError, match="RAY_STORAGE"):
+        storage.check(None, None)
+
+
+def test_absolute_local_ray_storage_accepted(monkeypatch, tmp_path):
+    monkeypatch.setenv("RAY_STORAGE", str(tmp_path / "results"))
+    storage.check(None, None)

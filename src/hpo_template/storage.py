@@ -14,7 +14,7 @@ import importlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
 
 
 @dataclass(frozen=True)
@@ -39,14 +39,17 @@ def register_backend(backend: StorageBackend) -> None:
 def _parse(uri: str):
     """Split ``uri``, returning (scheme, parsed); scheme None means local.
 
-    A plain path (including a Windows drive path) has no scheme and is
-    local storage, like a ``file:`` URI.
+    Only ``scheme://...`` and ``file:...`` values are URIs. Everything else
+    is a plain local path (including Windows drive paths, and POSIX names
+    containing ``?`` or ``:``), like a ``file:`` URI.
     """
+    if "://" not in uri and not uri.lower().startswith("file:"):
+        return None, SplitResult("", "", uri, "", "")
     parsed = urlsplit(uri)
     scheme = parsed.scheme.lower()
     if len(scheme) <= 1:
-        # No scheme, or a Windows drive letter ("C:\...").
-        return None, parsed
+        # A Windows drive letter ("C:\..."), not a scheme.
+        return None, SplitResult("", "", uri, "", "")
     return scheme, parsed
 
 
@@ -143,3 +146,12 @@ def check(artifact_location: str | None, storage_path: str | None) -> None:
         if ray_storage:
             _check_uri(ray_storage, parameter="storage_path",
                        label="RAY_STORAGE")
+            scheme, _ = _parse(ray_storage)
+            if scheme is None and not os.path.isabs(ray_storage):
+                # Ray passes it to pyarrow.fs, which needs an absolute
+                # local path; reject before any run is recorded (the value
+                # itself is never echoed).
+                raise ValueError(
+                    "RAY_STORAGE is a relative path, which Ray cannot "
+                    "resolve; make it absolute or set storage_path instead"
+                )
