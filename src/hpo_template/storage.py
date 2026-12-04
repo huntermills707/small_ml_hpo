@@ -65,6 +65,21 @@ def redact(uri: str) -> str:
     return urlunsplit((scheme, netloc, parsed.path, "", parsed.fragment))
 
 
+def _file_uri_to_path(parsed) -> str:
+    """Local path of a ``file:`` URI, keeping the server of UNC locations.
+
+    url2pathname unquotes (``Path.as_uri()`` re-encodes, so a percent-encoded
+    file URI must be decoded first) and, on Windows, drops the slash before
+    the drive letter in ``file:///C:/...`` URIs.
+    """
+    path = url2pathname(parsed.path)
+    if parsed.hostname and parsed.hostname.lower() != "localhost":
+        # file://server/share/...: keep the server (a UNC path on Windows),
+        # or shares on different hosts would compare equal.
+        path = f"//{parsed.hostname}{path}"
+    return path
+
+
 def normalize_location(uri: str) -> str:
     """Normalize an artifact location for comparison and recording.
 
@@ -73,10 +88,7 @@ def normalize_location(uri: str) -> str:
     """
     scheme, parsed = _parse(uri)
     if scheme is None or scheme == "file":
-        # url2pathname unquotes (as_uri() re-encodes, so a percent-encoded
-        # file URI must be decoded first) and, on Windows, drops the slash
-        # before the drive letter in file:///C:/... URIs.
-        path = url2pathname(parsed.path) if scheme == "file" else uri
+        path = _file_uri_to_path(parsed) if scheme == "file" else uri
         return Path(os.path.abspath(path)).as_uri()
     return uri.rstrip("/")
 
@@ -93,7 +105,7 @@ def absolutize_local(path: str) -> str:
     if scheme is None:
         return os.path.abspath(path)
     if scheme == "file":
-        local = url2pathname(parsed.path)
+        local = _file_uri_to_path(parsed)
         if not os.path.isabs(local):
             return Path(os.path.abspath(local)).as_uri()
     return path
@@ -153,8 +165,14 @@ def check(artifact_location: str | None, storage_path: str | None) -> None:
         if ray_storage:
             _check_uri(ray_storage, parameter="storage_path",
                        label="RAY_STORAGE")
-            scheme, _ = _parse(ray_storage)
-            if scheme is None and not os.path.isabs(ray_storage):
+            scheme, parsed = _parse(ray_storage)
+            if scheme is None:
+                local = ray_storage
+            elif scheme == "file":
+                local = _file_uri_to_path(parsed)
+            else:
+                local = None  # remote URI: resolved by Ray's backend
+            if local is not None and not os.path.isabs(local):
                 # Ray passes it to pyarrow.fs, which needs an absolute
                 # local path; reject before any run is recorded (the value
                 # itself is never echoed).

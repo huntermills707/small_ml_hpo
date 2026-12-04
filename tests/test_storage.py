@@ -1,6 +1,7 @@
 """Tests for storage.py (tasks 2.1-2.2, specs/artifact-storage)."""
 
 import logging
+import os
 from pathlib import Path
 
 import pytest
@@ -122,17 +123,20 @@ def test_absolutize_local(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     assert storage.absolutize_local("ray-results") == \
         str(tmp_path / "ray-results")
-    assert storage.absolutize_local("/abs/path") == "/abs/path"
+    absolute = str(tmp_path / "abs")
+    assert storage.absolutize_local(absolute) == absolute
     assert storage.absolutize_local("s3://bucket/x") == "s3://bucket/x"
-    assert storage.absolutize_local("file:///data/x") == "file:///data/x"
+    file_uri = (tmp_path / "x").as_uri()
+    assert storage.absolutize_local(file_uri) == file_uri
 
 
 def test_local_paths_with_query_or_colon_are_paths(tmp_path):
     # Valid POSIX names, not URIs: no credentials or scheme errors.
-    storage.check("/mnt/hpo?run=1", "runs:v1/x")
-    assert storage.redact("/mnt/hpo?run=1") == "/mnt/hpo?run=1"
-    assert storage.normalize_location("/mnt/hpo?run=1") == \
-        Path("/mnt/hpo?run=1").as_uri()
+    weird = str(tmp_path / "hpo?run=1")
+    storage.check(weird, "runs:v1/x")
+    assert storage.redact(weird) == weird
+    assert storage.normalize_location(weird) == \
+        (tmp_path / "hpo?run=1").as_uri()
     assert storage.absolutize_local("runs:v1/x").endswith("runs:v1/x")
 
 
@@ -142,21 +146,36 @@ def test_relative_ray_storage_rejected(monkeypatch):
         storage.check(None, None)
 
 
+def test_relative_file_uri_ray_storage_rejected(monkeypatch):
+    monkeypatch.setenv("RAY_STORAGE", "file:relative/results")
+    with pytest.raises(ValueError, match="RAY_STORAGE"):
+        storage.check(None, None)
+
+
 def test_absolute_local_ray_storage_accepted(monkeypatch, tmp_path):
     monkeypatch.setenv("RAY_STORAGE", str(tmp_path / "results"))
     storage.check(None, None)
+    monkeypatch.setenv("RAY_STORAGE", (tmp_path / "results").as_uri())
+    storage.check(None, None)
 
 
-def test_normalize_location_preserves_root_path():
-    assert storage.normalize_location("/") == "file:///"
-    assert storage.normalize_location("file:///") == "file:///"
-    assert storage.normalize_location("file:///data/hpo/") == \
-        "file:///data/hpo"
+def test_normalize_location_preserves_root_path(tmp_path):
+    root_uri = Path(os.path.abspath(os.sep)).as_uri()
+    assert storage.normalize_location(os.sep) == root_uri
+    assert storage.normalize_location(root_uri) == root_uri
+    trailing = (tmp_path / "hpo").as_uri() + "/"
+    assert storage.normalize_location(trailing) == (tmp_path / "hpo").as_uri()
 
 
 def test_absolutize_local_resolves_relative_file_uri(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     resolved = storage.absolutize_local("file:relative/results")
     assert resolved == (tmp_path / "relative" / "results").as_uri()
-    # absolute file URIs stay unchanged
-    assert storage.absolutize_local("file:///data/x") == "file:///data/x"
+
+
+def test_normalize_location_keeps_file_uri_server():
+    a = storage.normalize_location("file://server-a/share/hpo")
+    b = storage.normalize_location("file://server-b/share/hpo")
+    assert a != b  # shares on different hosts stay distinct
+    assert "server-a" in a and "server-b" in b
+    assert storage.normalize_location(a) == a  # stable round trip
