@@ -54,7 +54,7 @@ Native thread pools (OpenMP and BLAS) used to train a trial's model SHALL be lim
 - **THEN** every trial trains with 1 thread
 
 ### Requirement: Cluster selection
-The search estimator SHALL accept an optional cluster address. `fit` SHALL use the process's existing connection to the tuning engine if there is one; otherwise it SHALL connect to the address parameter, else `RAY_ADDRESS`, else start a local cluster. Remote-client addresses (`ray://`) SHALL be rejected when `fit` is called, before anything is recorded.
+The search estimator SHALL accept an optional cluster address. `fit` SHALL use the process's existing connection to the tuning engine if there is one; otherwise it SHALL connect to the address parameter, else `RAY_ADDRESS`, else start a new local instance. With no address from either source, `fit` SHALL NOT join an existing cluster, even one this machine belongs to.
 
 #### Scenario: Joining an existing cluster
 - **WHEN** a search with `ray_address="auto"` is fitted on a machine that is part of a running cluster, in a process with no existing connection
@@ -64,13 +64,24 @@ The search estimator SHALL accept an optional cluster address. `fit` SHALL use t
 - **WHEN** no cluster address is set on the search and `RAY_ADDRESS` names a running cluster that this machine belongs to
 - **THEN** the session runs its trials on that cluster
 
+#### Scenario: No address on a cluster node
+- **WHEN** no cluster address is set on the search, `RAY_ADDRESS` is unset, and the machine is part of a running cluster, in a process with no existing connection
+- **THEN** the session runs its trials on a new local instance on this machine only, and the parent run records that local instance's address
+
 #### Scenario: Existing connection used
 - **WHEN** the user has connected to a cluster with their own options before calling `fit`
 - **THEN** the session runs its trials over that connection, and the parent run records that cluster's address
 
+### Requirement: Remote client connections rejected
+A remote-client address (`ray://`), from the address parameter or `RAY_ADDRESS`, and an existing remote-client connection SHALL be rejected when `fit` is called, before anything is recorded.
+
 #### Scenario: Remote client address rejected
 - **WHEN** a search with `ray_address="ray://head:10001"` is fitted
 - **THEN** fitting fails with an error suggesting running on a cluster node or submitting the script as a cluster job, and nothing is recorded
+
+#### Scenario: Existing remote client connection rejected
+- **WHEN** the process is already connected to a cluster through a `ray://` client connection and a search is fitted
+- **THEN** fitting fails with the same error, and nothing is recorded
 
 ### Requirement: Infeasible reservations rejected before anything is recorded
 Before the session records anything, `fit` SHALL check that at least one live node can fit one trial's CPU and memory reservation. If none can, `fit` SHALL fail with an error stating the request and the largest node's capacity.
@@ -80,14 +91,18 @@ Before the session records anything, `fit` SHALL check that at least one live no
 - **THEN** fitting fails promptly with an error naming 16 requested CPUs and 8 available on the largest node, and no experiment or parent run is created
 
 ### Requirement: Resources recorded
-The parent run SHALL record the maximum concurrent trials, the resolved per-trial CPU count and memory, and the cluster address used. Each child run SHALL record the node it ran on.
+The parent run SHALL record the maximum concurrent trials, the resolved per-trial CPU count and memory, and the address of the cluster actually connected to, as reported by the tuning engine after connecting, including when an existing connection was reused. Each child run SHALL record the identifier of the node it ran on, as reported by the trial itself; a trial that failed before reporting any result SHALL record the node as unknown.
 
 #### Scenario: Placement visible after a session
 - **WHEN** a session ran trials on two different nodes
-- **THEN** its parent run records the concurrency and per-trial resources, and each child run records the node that trial ran on
+- **THEN** its parent run records the concurrency and per-trial resources, and each child run records the node ID that trial ran on, with two distinct node IDs across the child runs
+
+#### Scenario: Trial failing before its first report
+- **WHEN** a trial fails before reporting any result
+- **THEN** its child run records the node as unknown
 
 ### Requirement: Shared trial storage warning
-When more than one live node is present and the trial-results storage is unset or local, `fit` SHALL emit a warning and record it on the parent run, and SHALL continue the session.
+When more than one live node is present and the trial-results storage is unset or uses local storage (a plain path or `file:` URI), `fit` SHALL emit a warning and record it on the parent run, and SHALL continue the session.
 
 #### Scenario: Two nodes with local trial storage
 - **WHEN** a search with no trial-results storage set is fitted on a cluster with two live nodes

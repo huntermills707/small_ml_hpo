@@ -213,6 +213,59 @@ FINISHED; `score` and `promote` log to it afterwards (test scores, test
 datasets, promotion decision), and their errors are recorded as tags without
 changing its status — a failed `score` never costs you a seed source.
 
+## Shared storage
+
+By default, artifacts (the trials table, and the models logged by
+`promote`) and Ray Tune's per-trial results are written to the local disk
+of the machine that calls `fit`. Two URI parameters move them:
+
+```python
+from hpo_template import HPOSearchCV
+
+search = HPOSearchCV(
+    estimator,
+    param_distributions,
+    artifact_location="/mnt/shared/hpo/artifacts",  # MLflow artifacts
+    storage_path="/mnt/shared/hpo/ray-results",     # Ray Tune trial results
+    n_trials=2,
+)
+search.fit(X_train, y_train)
+```
+
+Only **local storage** is supported and tested: plain paths and `file:`
+URIs. Sharing state across machines therefore means a filesystem mounted at
+the same path on every machine (e.g. NFS). Shared artifact storage alone is
+not enough either: sessions on different machines also need a shared
+`tracking_uri` (e.g. a tracking server).
+
+An experiment's artifact location is fixed when the experiment is created;
+to store artifacts elsewhere, use a new `experiment_name`.
+
+Remote backends (object stores and the like) are an **unsupported, untested
+extension point**: one registration makes `fit` accept and check a URI
+scheme, while MLflow and Ray still do the actual I/O through their own
+backends. Register S3 before `fit`:
+
+```python
+from hpo_template.storage import StorageBackend, register_backend
+
+register_backend(StorageBackend("s3", client_module="boto3", package="boto3"))
+search = HPOSearchCV(estimator, param_distributions,
+                     artifact_location="s3://my-bucket/hpo")
+```
+
+Other schemes follow the same pattern: `gs` needs `gcsfs`, `wasbs` needs
+`azure-storage-blob`, `abfss` needs `azure-storage-file-datalake`, and
+`mlflow-artifacts` needs no client package. Run a small smoke session
+against a new backend before a large one. For `storage_path`, Ray only
+resolves schemes `pyarrow.fs` supports (e.g. `s3`, `gs`, `hdfs`), whatever
+is registered. `RAY_STORAGE`, when it supplies the trial-results storage,
+is checked like `storage_path`.
+
+Credentials never go in the URI (user info and query strings are rejected,
+and never recorded): each backend reads them from its standard environment
+and credential chain (e.g. `AWS_*`, `GOOGLE_APPLICATION_CREDENTIALS`).
+
 ## Running the demo
 
 The demo simulates monthly full data snapshots from the public Bike Sharing

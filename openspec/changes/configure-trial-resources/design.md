@@ -3,11 +3,11 @@
 ## Context
 
 - `HPOSearchCV._validate_parameters` requires `max_concurrent_trials >= 1` and accepts any `resources_per_trial` dict whose values are positive numbers. `tuning.run_tuning` wraps the trainable with `tune.with_resources(trainable, resources_per_trial)`, which Ray turns into a single-bundle placement group, and caps concurrency with `ConcurrencyLimiter` (Optuna) or the greedy limiter.
-- Nothing calls `ray.init`. `Tuner.fit()` starts Ray implicitly; that honors `RAY_ADDRESS` and an already-running local cluster, but ships nothing to workers.
+- Nothing calls `ray.init`. `Tuner.fit()` starts Ray implicitly, which behaves like `ray.init()` with no address: it honors `RAY_ADDRESS`, and otherwise joins the cluster most recently started with `ray start` on this machine (recorded under `/tmp/ray/ray_current_cluster`), if any, before falling back to a new local instance (Ray 2.60 `services.get_ray_address_from_environment`). It ships nothing to workers, so on a cluster node a session can silently spread over the whole cluster without the package.
 - Ray sets `OMP_NUM_THREADS` in each trial to its CPU reservation: checked on Ray 2.60.1, a trial sees `1` by default and `2` with `{"cpu": 2}`, while the driver has it unset. OpenMP models such as LightGBM therefore already stay within their reservation in trials.
 - The `best_estimator_` refit (in `fit`) and the training-length runs and refits in `promote` run on the driver, with no thread limit.
 - Data reaches trials through `tune.with_parameters`, which stores it in Ray's object store, so remote nodes can read it. The estimator is pickled with cloudpickle: classes defined in `__main__` travel by value, classes from importable modules by reference, so those modules must be importable on the workers.
-- All MLflow logging happens on the driver: the `MLflowLoggerCallback` and the `TrialRecorder` are driver-side callbacks. Ray adds `node_ip` and `hostname` to every reported trial result.
+- All MLflow logging happens on the driver: the `MLflowLoggerCallback` and the `TrialRecorder` are driver-side callbacks. Ray adds `node_ip` and `hostname` to every reported trial result, but not a node ID. On the driver, a trial's location (`Trial.temporary_state.location`) is likewise only an IP and is filled from results. Nodes simulated by `ray.cluster_utils.Cluster` on one host share an IP, and so may real nodes behind NAT or in containers, so an IP does not identify a node. A trial that fails before its first report (e.g. `set_params` raising in `trainable.run_trial`, outside the fit error handling) leaves no result, and `TrialRecorder.on_trial_error` records only that it failed.
 
 ## Goals / Non-Goals
 
@@ -42,10 +42,13 @@
 **D3. Concurrency stays on the searcher-level limiters** (as today), not `TuneConfig.max_concurrent_trials`. Optuna's `constant_liar` and the startup-proposal ordering (hpo-modes) rely on the limiter wrapping the searcher.
 
 **D4. Cluster connection (`cluster.connect(ray_address)`)**, called from `fit` after parameter validation (including the storage checks) and before `ensure_experiment`, so a rejected `fit` leaves no experiment behind:
-- **Ray already initialized in this process:** use that connection as is; `ray_address` and `RAY_ADDRESS` are not consulted. This keeps repeated `fit` calls in a notebook working, and lets users pass their own `runtime_env`, namespace or logging options through `ray.init(...)`.
+- **Ray already initialized in this process:** if it is a Ray Client connection (`ray.util.client.ray.is_connected()`; `ray.is_initialized()` is also true then), reject it with the same error as a `ray://` address, before anything is recorded. Otherwise use that connection as is; `ray_address` and `RAY_ADDRESS` are not consulted. This keeps repeated `fit` calls in a notebook working, and lets users pass their own `runtime_env`, namespace or logging options through `ray.init(...)`.
 - **Otherwise the address is `ray_address`, else `RAY_ADDRESS`.** A `ray://` address from the environment is rejected the same way as one from the parameter.
-- **No address:** `ray.init()` starts a local instance (today's behavior, made explicit).
+- **No address:** `ray.init(address="local")` always starts a new local instance. Plain `ray.init()` would instead join a `ray start` cluster on this machine without shipping the package; joining a cluster is now always explicit (`ray_address="auto"`, an address, or `RAY_ADDRESS`).
 - **An address:** `ray.init(address=…, runtime_env={"py_modules": [<hpo_template package dir>]})` ships our package to the workers. Third-party dependencies and the user's own modules must already be installed on the workers.
+- Alternative considered: keep Ray's auto-join when no address is set, and ship `py_modules` on every `ray.init` the search makes. It keeps today's implicit behavior, but whether a session runs on one machine or a whole cluster would depend on whether `ray start` was ever run on the machine, which is easy to miss.
+
+`cluster.connect` returns the address actually connected to, read from Ray after connecting (`ray.get_runtime_context().gcs_address`), on every path including reuse, for recording (D7).
 
 **D5. Feasibility check.** `ray.nodes()` is filtered to alive nodes. The check passes if any node's total `CPU` is at least `cpu` and its `memory` is at least `mem`. Otherwise it raises, naming the request and the largest node's capacity. Only node totals are checked, not current availability: a busy node will free up, but a node that is too small never will.
 
@@ -60,21 +63,25 @@ A model that sets its own thread count explicitly (for example LightGBM's `num_t
 - Alternative considered: set the environment variables on the driver. They are process-wide and have no effect once the native libraries are loaded.
 
 **D7. Recording.**
-- `ParentRunInfo` gains, and `open_parent` logs, the params `max_concurrent_trials`, `resources_per_trial` (the resolved dict as canonical JSON, memory in bytes, `0` when unset) and `ray_address` (`local` for a local instance, otherwise the connected cluster's address).
-- `tracking.tag_child_runs` adds the tag `hpo.node_ip`, taken from the trial's recorded results.
+- `ParentRunInfo` gains, and `open_parent` logs, the params `max_concurrent_trials`, `resources_per_trial` (the resolved dict as canonical JSON, memory in bytes, `0` when unset) and `ray_address` (the address `cluster.connect` returned, i.e. the GCS address actually connected to, whether the instance is local, joined, or reused; never a label such as `local`).
+- Node identity comes from the trainable, not the driver: `run_trial` reads `ray.get_runtime_context().get_node_id()` as its first statement and adds it as `node_id` to every result it reports (including failure results reported under `error_score`). `tracking.tag_child_runs` sets `hpo.node_id` from the recorded results, and `hpo.node_ip` alongside it for readability.
+- A trial with no recorded result (it failed before its first report, e.g. `set_params` raised or `error_score="raise"`) gets `hpo.node_id=unknown`, so every child run carries the tag. Moving `set_params` into the error handling to report such failures would change how they interact with `error_score`, which is out of scope.
+- Alternative considered: capturing placement on the driver at trial start. The driver only learns an IP, and only from results, through Tune internals.
 
-**D8. Shared-storage warning.** When more than one alive node exists and `storage_path` (from `add-artifact-storage-uris`) is unset or local, `fit` emits a `UserWarning` and sets the tag `hpo.warning` on the parent run. It does not fail: the local path may be an NFS mount on every node.
+**D8. Shared-storage warning.** When more than one alive node exists and `storage_path` (from `add-artifact-storage-uris`) is unset or uses the built-in local backend (a plain path or `file:`), `fit` emits a `UserWarning` and sets the tag `hpo.warning` on the parent run. It does not fail: the local path may be an NFS mount on every node.
 
 ## Risks / Trade-offs
 
 - [Refits use more threads than their trials, so a thread-sensitive model such as LightGBM can score slightly differently from the same config in a trial] → Accepted. The refit trains on more data than any trial, which dominates the difference. Champion and challenger are both refit on the driver the same way, so the promotion comparison stays fair.
 - [Callers passing fractional CPUs or other keys break] → Marked BREAKING in the proposal; the error names the offending key or value.
-- [An existing Ray connection silently wins over `ray_address`] → Documented; the parent run records the address actually used.
+- [An existing Ray connection silently wins over `ray_address`] → Documented; the parent run records the address actually used. An existing Ray Client connection is rejected rather than reused (D4).
+- [Trials that fail before reporting have no known node] → Tagged `unknown`; such failures happen before any training, so their placement does not matter for oversubscription.
+- [On a machine where `ray start` was run, a session with no address no longer joins that cluster as today's implicit start does] → Intended, and marked in the proposal. The README says to pass `ray_address="auto"` or set `RAY_ADDRESS` to use the cluster.
 - [Infeasible check misses autoscaling clusters] → Non-goal. Documented: start nodes first, or reduce the request.
 - [User modules or package versions missing on a worker] → The trial fails and follows `error_score`. Documented requirement to run the same image or venv on every node, with the user's modules installed.
-- [Multi-node tests are slow or flaky] → Use `ray.cluster_utils.Cluster` with two small simulated nodes in one test marked `slow` and still run in CI. Keep the other tests on the local instance.
+- [Multi-node tests are slow or flaky] → Use `ray.cluster_utils.Cluster` with two small simulated nodes in one test marked `slow`, asserting on distinct `node_id` values (the simulated nodes share an IP), (registered under `[tool.pytest.ini_options] markers` in `pyproject.toml`) and still run in CI, which runs plain `pytest -q`. Keep the other tests on the local instance.
 - [Concurrency > 1 changes which trials ASHA prunes] → Already true at the default of 4. The hpo-modes ordering guarantees hold by proposal order.
 
 ## Migration Plan
 
-Callers passing keys other than `cpu`/`memory`, or fractional CPUs, in `resources_per_trial` change them to whole CPUs. Everything else is additive. Rollback: revert the change.
+Callers passing keys other than `cpu`/`memory`, or fractional CPUs, in `resources_per_trial` change them to whole CPUs. Users who relied on a session implicitly joining a `ray start` cluster on the same machine pass `ray_address="auto"` or set `RAY_ADDRESS`. Everything else is additive. Rollback: revert the change.
