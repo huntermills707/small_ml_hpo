@@ -19,10 +19,15 @@ def ray_temp_dir():
 
     Ray otherwise leaves a ``/tmp/ray/session_*`` directory (logs, object
     spill, sockets) behind for every ``ray.init``, gigabytes per full run.
-    The path stays short: Ray's unix sockets live under it.
+    The path must stay short: Ray's unix sockets live under it, and socket
+    paths are capped (~103 bytes on macOS). So on POSIX it is rooted at
+    ``/tmp`` rather than ``$TMPDIR``, which on macOS is a long
+    ``/var/folders/...`` path (the same reason Ray itself defaults to
+    ``/tmp/ray`` there).
     """
     previous = os.environ.get("RAY_TMPDIR")
-    path = tempfile.mkdtemp(prefix="hpo-ray-")
+    root = "/tmp" if os.name == "posix" and os.path.isdir("/tmp") else None
+    path = tempfile.mkdtemp(prefix="hpo-ray-", dir=root)
     os.environ["RAY_TMPDIR"] = path
     try:
         yield path
