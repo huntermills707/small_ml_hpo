@@ -31,6 +31,8 @@ packages = ["src/hpo_template"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# keep tmp_path dirs only for failed tests (passing runs leave nothing behind)
+tmp_path_retention_policy = "failed"
 markers = [
     "slow: long-running tests (e.g. a simulated multi-node Ray cluster)",
 ]

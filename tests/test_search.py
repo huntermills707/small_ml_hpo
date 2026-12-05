@@ -334,12 +334,16 @@ def test_randomstate_instance_is_accepted_and_advanced():
 
 
 def test_none_random_state_draws_from_global_numpy_state():
-    np.random.seed(123)
-    first = _derive_seeds(None)
-    np.random.seed(123)
-    assert _derive_seeds(None) == first
-    # Unseeded sessions no longer share one sampler seed.
-    assert len({_derive_seeds(None)[0] for _ in range(5)}) > 1
+    state = np.random.get_state()
+    try:
+        np.random.seed(123)
+        first = _derive_seeds(None)
+        np.random.seed(123)
+        assert _derive_seeds(None) == first
+        # Unseeded sessions no longer share one sampler seed.
+        assert len({_derive_seeds(None)[0] for _ in range(5)}) > 1
+    finally:
+        np.random.set_state(state)
 
 
 def test_invalid_random_state_rejected():

@@ -1,5 +1,9 @@
 """Shared test fixtures: a tiny learnable tabular dataset and search setup."""
 
+import os
+import shutil
+import tempfile
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -7,6 +11,31 @@ from lightgbm import LGBMRegressor
 from optuna.distributions import FloatDistribution, IntDistribution
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+
+
+@pytest.fixture(scope="session", autouse=True)
+def ray_temp_dir():
+    """Give Ray a throwaway temp root for this test run and delete it after.
+
+    Ray otherwise leaves a ``/tmp/ray/session_*`` directory (logs, object
+    spill, sockets) behind for every ``ray.init``, gigabytes per full run.
+    The path stays short: Ray's unix sockets live under it.
+    """
+    previous = os.environ.get("RAY_TMPDIR")
+    path = tempfile.mkdtemp(prefix="hpo-ray-")
+    os.environ["RAY_TMPDIR"] = path
+    try:
+        yield path
+    finally:
+        import ray
+
+        if ray.is_initialized():
+            ray.shutdown()
+        if previous is None:
+            os.environ.pop("RAY_TMPDIR", None)
+        else:
+            os.environ["RAY_TMPDIR"] = previous
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def make_tiny_frame(seed: int = 42, n_months: int = 10, rows_per_month: int = 50) -> pd.DataFrame:
