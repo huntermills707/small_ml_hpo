@@ -110,7 +110,9 @@ the search space entirely: it retrains the parents' configs verbatim,
 skipping distribution and default validation, and fails only if the estimator
 itself rejects a parameter name. Use a different `random_state` per session:
 with the same seed, the random startup trials repeat the identical random
-stream.
+stream. As in scikit-learn, `random_state` takes an int, a NumPy
+`RandomState`, or `None` (draw from NumPy's global random state, so
+unseeded sessions differ).
 
 ## Cross-validation and scoring
 

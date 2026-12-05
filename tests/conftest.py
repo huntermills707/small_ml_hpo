@@ -1,5 +1,9 @@
 """Shared test fixtures: a tiny learnable tabular dataset and search setup."""
 
+import os
+import shutil
+import tempfile
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -7,6 +11,36 @@ from lightgbm import LGBMRegressor
 from optuna.distributions import FloatDistribution, IntDistribution
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+
+
+@pytest.fixture(scope="session", autouse=True)
+def ray_temp_dir():
+    """Give Ray a throwaway temp root for this test run and delete it after.
+
+    Ray otherwise leaves a ``/tmp/ray/session_*`` directory (logs, object
+    spill, sockets) behind for every ``ray.init``, gigabytes per full run.
+    The path must stay short: Ray's unix sockets live under it, and socket
+    paths are capped (~103 bytes on macOS). So on POSIX it is rooted at
+    ``/tmp`` rather than ``$TMPDIR``, which on macOS is a long
+    ``/var/folders/...`` path (the same reason Ray itself defaults to
+    ``/tmp/ray`` there).
+    """
+    previous = os.environ.get("RAY_TMPDIR")
+    root = "/tmp" if os.name == "posix" and os.path.isdir("/tmp") else None
+    path = tempfile.mkdtemp(prefix="hpo-ray-", dir=root)
+    os.environ["RAY_TMPDIR"] = path
+    try:
+        yield path
+    finally:
+        import ray
+
+        if ray.is_initialized():
+            ray.shutdown()
+        if previous is None:
+            os.environ.pop("RAY_TMPDIR", None)
+        else:
+            os.environ["RAY_TMPDIR"] = previous
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def make_tiny_frame(seed: int = 42, n_months: int = 10, rows_per_month: int = 50) -> pd.DataFrame:

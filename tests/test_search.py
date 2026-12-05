@@ -21,7 +21,7 @@ from sklearn.preprocessing import StandardScaler
 
 from hpo_template import tracking
 from hpo_template.seeds import SeedDroppedWarning
-from hpo_template.search import HPOSearchCV
+from hpo_template.search import HPOSearchCV, _derive_seeds
 from hpo_template.stepwise import StepwisePipeline
 from tests.conftest import make_tiny_frame
 
@@ -317,6 +317,46 @@ def test_greedy_accepts_unknown_distribution_names_and_defaults(tmp_path):
     ).fit(X, y)
     assert s2.mode_run_ == "greedy"
     assert s2.n_trials_ == 1
+
+
+def test_int_random_state_seeds_sampler_directly_and_is_reproducible():
+    assert _derive_seeds(7)[0] == 7
+    assert _derive_seeds(7) == _derive_seeds(7)
+    # NumPy integers are integers too (previously fell back to seed 0).
+    assert _derive_seeds(np.int64(7)) == _derive_seeds(7)
+
+
+def test_randomstate_instance_is_accepted_and_advanced():
+    a = _derive_seeds(np.random.RandomState(7))
+    assert a == _derive_seeds(np.random.RandomState(7))
+    rng = np.random.RandomState(7)
+    assert _derive_seeds(rng) != _derive_seeds(rng)
+
+
+def test_none_random_state_draws_from_global_numpy_state():
+    state = np.random.get_state()
+    try:
+        np.random.seed(123)
+        first = _derive_seeds(None)
+        np.random.seed(123)
+        assert _derive_seeds(None) == first
+        # Unseeded sessions no longer share one sampler seed.
+        assert len({_derive_seeds(None)[0] for _ in range(5)}) > 1
+    finally:
+        np.random.set_state(state)
+
+
+def test_invalid_random_state_rejected():
+    with pytest.raises(ValueError):
+        _derive_seeds("seven")
+
+
+def test_fit_accepts_randomstate_instance(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, random_state=np.random.RandomState(7)).fit(X, y)
+    run = s._client.get_run(s.parent_run_id_)
+    assert int(run.data.params["refit_random_state"]) == _derive_seeds(
+        np.random.RandomState(7))[1]
 
 
 def test_refit_config_uses_common_seed_for_none_random_state(tmp_path):

@@ -14,6 +14,7 @@ fitted attributes.
 from __future__ import annotations
 
 import json
+import numbers
 import os
 import warnings
 from typing import Any
@@ -22,6 +23,7 @@ import numpy as np
 from sklearn.base import BaseEstimator, MetaEstimatorMixin, clone, is_classifier
 from sklearn.metrics import check_scoring
 from sklearn.model_selection import check_cv
+from sklearn.utils import check_random_state
 from sklearn.utils.metaestimators import available_if
 from sklearn.utils.validation import check_is_fitted
 
@@ -47,15 +49,32 @@ def _resolve_tracking_uri(tracking_uri: str | None) -> str:
     return os.environ.get("MLFLOW_TRACKING_URI") or DEFAULT_TRACKING_URI
 
 
-def _derive_refit_seed(random_state: Any) -> int:
-    """One integer refit seed per fit (design D1).
+_SEED_BOUND = 2**31 - 1
 
-    Derived deterministically from ``random_state`` when it is set, else
-    generated from fresh entropy; recorded on the parent run either way.
+
+def _derive_seeds(random_state: Any) -> tuple[int, int]:
+    """Resolve ``random_state`` into ``(sampler_seed, refit_seed)``.
+
+    Follows the scikit-learn convention (``check_random_state``):
+
+    - an integer (Python or NumPy) is used directly as the Optuna sampler
+      seed, and the refit seed (design D1) is derived from it, so a seeded
+      session is fully reproducible;
+    - a ``RandomState`` instance is drawn from (and so advanced), as with
+      any scikit-learn estimator;
+    - ``None`` draws from NumPy's global random state, so unseeded sessions
+      differ from one another unless ``np.random.seed`` was set.
+
+    The refit seed is recorded on the parent run either way.
     """
-    if random_state is None:
-        return int(np.random.default_rng().integers(0, 2**31 - 1))
-    return int(np.random.RandomState(random_state).randint(0, 2**31 - 1))
+    if isinstance(random_state, numbers.Integral):
+        seed = int(random_state)
+        refit_seed = int(np.random.RandomState(seed).randint(0, _SEED_BOUND))
+        return seed, refit_seed
+    rng = check_random_state(random_state)
+    refit_seed = int(rng.randint(0, _SEED_BOUND))
+    sampler_seed = int(rng.randint(0, _SEED_BOUND))
+    return sampler_seed, refit_seed
 
 
 def _best_estimator_has(attr: str) -> Any:
@@ -388,10 +407,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
         space_definition = serialize_distributions(
             self.param_distributions, self.param_defaults
         )
-        refit_seed = _derive_refit_seed(self.random_state)
-        sampler_seed = (
-            self.random_state if isinstance(self.random_state, int) else 0
-        )
+        sampler_seed, refit_seed = _derive_seeds(self.random_state)
 
         tracking_uri = _resolve_tracking_uri(self.tracking_uri)
         client = tracking.make_client(tracking_uri)
