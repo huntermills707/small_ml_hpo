@@ -252,6 +252,81 @@ def test_parent_without_trials_table_rejected(client):
         tracking.load_parent_session(client, run_id)
 
 
+# --- concurrency, resources and placement recording (trial-resources spec) -------
+
+def test_parent_run_records_concurrency_resources_and_address(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, max_concurrent_trials=2,
+                    resources_per_trial={"cpu": 1, "memory": "1GiB"}).fit(X, y)
+    run = s._client.get_run(s.parent_run_id_)
+    p = run.data.params
+    assert p["max_concurrent_trials"] == "2"
+    assert json.loads(p["resources_per_trial"]) == {"cpu": 1, "memory": 2**30}
+    import ray
+
+    assert p["ray_address"] == ray.get_runtime_context().gcs_address
+
+
+def test_parent_run_records_default_reservation(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path).fit(X, y)
+    p = s._client.get_run(s.parent_run_id_).data.params
+    assert p["max_concurrent_trials"] == "2"  # make_search default
+    assert json.loads(p["resources_per_trial"]) == {"cpu": 1, "memory": 0}
+    assert p["ray_address"]
+
+
+def test_child_runs_record_node_placement(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path).fit(X, y)
+    children = tracking.child_runs(s._client, s.parent_run_id_)
+    assert children
+    node_ids = set()
+    for child in children:
+        node_id = child.data.tags["hpo.node_id"]
+        assert node_id != "unknown"
+        node_ids.add(node_id)
+        assert child.data.tags["hpo.node_ip"]
+    assert len(node_ids) == 1  # a local session runs on one node
+
+
+class _SetParamsFailsRegressor:
+    def __init__(self, boom: int = 0):
+        self.boom = boom
+
+    def get_params(self, deep=True):
+        return {"boom": self.boom}
+
+    def set_params(self, **params):
+        raise ValueError("set_params exploded")
+
+    def fit(self, X, y):
+        return self
+
+
+def test_trial_failing_before_first_report_records_unknown_node(tmp_path):
+    X, y = make_data()
+    search = make_search(
+        tmp_path,
+        estimator=Pipeline([("model", _SetParamsFailsRegressor())]),
+        param_distributions={"model__boom": __import__("optuna").distributions
+                             .CategoricalDistribution([1])},
+        n_trials=1,
+    )
+    with pytest.raises(ValueError, match="no trial completed"):
+        search.fit(X, y)
+    client = tracking.make_client(search.tracking_uri)
+    failed = [
+        r for r in _all_runs(search)
+        if r.info.status == "FAILED"
+        and r.data.tags.get(tracking.PARENT_ROLE_TAG) == tracking.PARENT_ROLE_VALUE
+    ]
+    assert len(failed) == 1
+    children = tracking.child_runs(client, failed[0].info.run_id)
+    assert children
+    assert all(c.data.tags["hpo.node_id"] == "unknown" for c in children)
+
+
 # --- CV and scorer provenance ---------------------------------------------------------
 
 def test_unseeded_shuffled_kfold_gives_different_fold_digests(tmp_path):

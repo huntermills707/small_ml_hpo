@@ -116,6 +116,14 @@ def absolutize_local(path: str) -> str:
     return path
 
 
+def is_local(uri: str | None) -> bool:
+    """True for unset values, plain paths and ``file:`` URIs (local storage)."""
+    if uri is None:
+        return True
+    scheme, _ = _parse(uri)
+    return scheme is None or scheme == "file"
+
+
 def _check_uri(uri: str, *, parameter: str, label: str | None = None) -> None:
     name = label or parameter
     scheme, parsed = _parse(uri)

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
 from typing import Any
 
 import numpy as np
@@ -24,7 +25,7 @@ from sklearn.model_selection import check_cv
 from sklearn.utils.metaestimators import available_if
 from sklearn.utils.validation import check_is_fitted
 
-from hpo_template import promotion, storage, tracking
+from hpo_template import cluster, promotion, storage, tracking
 from hpo_template import tuning as tuning_mod
 from hpo_template.data import data_digest, feature_schema, log_dataset_input
 from hpo_template.seeds import Candidate, select_seeds
@@ -76,6 +77,20 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
     - ``storage_path``: where Ray Tune writes per-trial results. ``None``
       uses Ray's default (``RAY_STORAGE``, else ``~/ray_results``).
 
+    Concurrency and cluster parameters (validated when ``fit`` is called):
+
+    - ``max_concurrent_trials``: how many trials run at once (default 4).
+    - ``resources_per_trial``: what each trial reserves while it runs, as
+      ``{"cpu": m, "memory": k}`` — ``cpu`` a whole number ≥ 1, ``memory``
+      bytes or a size string such as ``"4GB"``/``"4GiB"``. ``None`` reserves
+      1 CPU. Each trial runs entirely on one node.
+    - ``ray_address``: which Ray instance trials run on. ``None`` reuses a
+      connection the process already has, else ``RAY_ADDRESS``, else starts
+      a new local instance; ``"auto"`` or ``"host:6379"`` joins the cluster
+      this machine belongs to. A set address conflicting with an existing
+      connection (one the search did not make for that same address) fails
+      ``fit``. Ray Client (``ray://``) addresses are not supported.
+
     Plain paths and ``file:`` URIs (local or shared-mount storage) work out
     of the box; any other scheme needs a backend registered with
     ``hpo_template.storage.register_backend`` before ``fit``.
@@ -115,6 +130,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
         storage_path: str | None = None,
         max_concurrent_trials: int = 4,
         resources_per_trial: dict | None = None,
+        ray_address: str | None = None,
         grace_period: int = 10,
         reduction_factor: int = 3,
     ):
@@ -147,6 +163,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
         self.storage_path = storage_path
         self.max_concurrent_trials = max_concurrent_trials
         self.resources_per_trial = resources_per_trial
+        self.ray_address = ray_address
         self.grace_period = grace_period
         self.reduction_factor = reduction_factor
 
@@ -167,6 +184,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
             "_best_training_length", "_scorer_description",
             "_promotion_snapshot", "_test_digests", "_score_calls",
             "_last_test_score", "_promoted", "_promotion_outcome",
+            "_resolved_resources",
         ):
             self.__dict__.pop(name, None)
 
@@ -251,12 +269,70 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
                     f"requests, got {type(self.resources_per_trial).__name__}"
                 )
             for resource, amount in self.resources_per_trial.items():
-                if not isinstance(amount, (int, float)) or amount <= 0:
+                if resource == "gpu":
                     raise ValueError(
-                        f"resources_per_trial['{resource}'] must be a "
-                        f"positive number, got {amount!r}"
+                        "resources_per_trial supports only CPU and memory "
+                        f"reservations for now, got a 'gpu' request: "
+                        f"{amount!r}"
                     )
+                if resource == "cpu":
+                    if isinstance(amount, bool) or not isinstance(amount, int) \
+                            or amount < 1:
+                        raise ValueError(
+                            "resources_per_trial['cpu'] must be a whole "
+                            f"number of CPUs of at least 1, got {amount!r}"
+                        )
+                elif resource == "memory":
+                    if isinstance(amount, bool) or not isinstance(
+                        amount, (int, str)
+                    ):
+                        raise ValueError(
+                            "resources_per_trial['memory'] must be a byte "
+                            "count or a size string such as '4GB', got "
+                            f"{amount!r}"
+                        )
+                    if isinstance(amount, int) and amount < 0:
+                        raise ValueError(
+                            "resources_per_trial['memory'] must be "
+                            f"non-negative, got {amount!r}"
+                        )
+                    if isinstance(amount, str):
+                        cluster.parse_size(amount)  # raises naming the value
+                else:
+                    raise ValueError(
+                        f"unknown resource '{resource}' in "
+                        "resources_per_trial; only 'cpu' and 'memory' are "
+                        "supported"
+                    )
+        self._resolved_resources = self._resolve_resources()
+        if self.ray_address is not None:
+            if not isinstance(self.ray_address, str):
+                raise ValueError(
+                    "ray_address must be a cluster address string such as "
+                    f"'auto', got {type(self.ray_address).__name__}"
+                )
+            if not self.ray_address.strip():
+                raise ValueError(
+                    "ray_address must be a cluster address such as 'auto' "
+                    "or 'host:6379', or None for RAY_ADDRESS / a local "
+                    "instance; got an empty string"
+                )
+            if self.ray_address.startswith("ray://"):
+                raise ValueError(cluster.RAY_CLIENT_ERROR)
         storage.check(self.artifact_location, self.storage_path)
+
+    def _resolve_resources(self) -> dict[str, int]:
+        """The private per-trial reservation (design D1); the parameter
+        itself is never mutated, so ``get_params()`` returns what the user
+        passed. A memory request of 0 (or none) reserves no memory."""
+        given = self.resources_per_trial or {}
+        resolved = {"cpu": given.get("cpu", 1)}
+        memory = given.get("memory", 0)
+        if isinstance(memory, str):
+            memory = cluster.parse_size(memory)
+        if memory:
+            resolved["memory"] = memory
+        return resolved
 
     def _validate_pruning(self, cv_: Any, X: Any, y: Any, groups: Any) -> None:
         if not self.enable_pruning:
@@ -297,6 +373,12 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
         )
         self._validate_pruning(cv_, X, y, groups)
         scorer_description, scorer_complete = tracking.describe_scorer(self.scoring)
+        # Connect to Ray and check the reservation is feasible, after the
+        # cheap checks (so a typo fails without starting Ray) and still
+        # before anything is recorded (designs D4/D5).
+        connected_address = cluster.connect(self.ray_address)
+        cluster.check_feasible(self._resolved_resources)
+        storage_warning = self._shared_storage_warning()
 
         # 2. Materialize folds once, on the driver, so every trial and the
         # promotion refit use identical folds.
@@ -354,9 +436,22 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
             feature_schema=feature_schema(X),
             artifact_location=resolved_artifact_location,
             storage_path=resolved_storage_path,
+            max_concurrent_trials=self.max_concurrent_trials,
+            resources_per_trial=json.dumps(
+                {
+                    "cpu": self._resolved_resources["cpu"],
+                    "memory": self._resolved_resources.get("memory", 0),
+                },
+                sort_keys=True, separators=(",", ":"),
+            ),
+            ray_address=connected_address,
         )
         parent_id = tracking.open_parent(client, experiment_id, info)
         try:
+            if storage_warning is not None:
+                warnings.warn(storage_warning, UserWarning, stacklevel=2)
+                client.set_tag(parent_id, tracking.WARNING_TAG,
+                               storage_warning)
             # 4. A session whose promotion is bound to fail stops before
             # tuning.
             promotion.require_runnable_baseline(
@@ -396,7 +491,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
                 grace_period=self.grace_period,
                 reduction_factor=self.reduction_factor,
                 max_concurrent_trials=self.max_concurrent_trials,
-                resources_per_trial=self.resources_per_trial,
+                resources_per_trial=self._resolved_resources,
                 return_train_score=self.return_train_score,
                 error_score=self.error_score,
                 run_config=run_config,
@@ -503,6 +598,26 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
         self._promoted = False
         self._promotion_outcome = None
         return self
+
+    def _shared_storage_warning(self) -> str | None:
+        """The multi-node/local-storage warning, or None (design D8).
+
+        A warning, not a failure: the local path may be an NFS mount shared
+        by every node.
+        """
+        nodes = cluster.alive_nodes()
+        if len(nodes) <= 1:
+            return None
+        effective = self.storage_path or os.environ.get("RAY_STORAGE")
+        if not storage.is_local(effective):
+            return None
+        return (
+            f"this session runs on a cluster with {len(nodes)} alive "
+            "nodes, but Ray Tune writes per-trial results to local "
+            "storage, which nodes do not share; set storage_path (and "
+            "tracking_uri) to a location every node can reach, or ignore "
+            "this warning if the path is a shared mount such as NFS"
+        )
 
     def _select_seeds(
         self, client: Any, parent_id: str

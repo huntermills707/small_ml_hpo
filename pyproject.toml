@@ -31,3 +31,6 @@ packages = ["src/hpo_template"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: long-running tests (e.g. a simulated multi-node Ray cluster)",
+]

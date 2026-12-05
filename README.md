@@ -266,6 +266,76 @@ Credentials never go in the URI (user info and query strings are rejected,
 and never recorded): each backend reads them from its standard environment
 and credential chain (e.g. `AWS_*`, `GOOGLE_APPLICATION_CREDENTIALS`).
 
+## Concurrency and clusters
+
+Three parameters control how trials use compute, named the way Ray names
+them:
+
+- `max_concurrent_trials` (default 4): how many trials run at once.
+- `resources_per_trial`: what each trial reserves while it runs —
+  `{"cpu": m, "memory": k}` with a whole-number `cpu` ≥ 1 and `memory` in
+  bytes or as a size string (`"4GB"`, `"4GiB"`). The default reserves 1 CPU.
+  Each trial runs entirely on one machine; concurrent trials go to whichever
+  nodes have room.
+- `ray_address`: which Ray instance trials run on (see below).
+
+On one machine, nothing else is needed:
+
+```python
+from hpo_template import HPOSearchCV
+
+search = HPOSearchCV(
+    estimator,
+    param_distributions,
+    max_concurrent_trials=2,          # at most 2 trials at once
+    resources_per_trial={"cpu": 1},   # each trial reserves 1 CPU
+    n_trials=4,
+)
+search.fit(X_train, y_train)
+```
+
+Before anything is recorded, `fit` checks that some alive node can fit one
+trial's reservation; a request no node can satisfy fails instead of waiting
+forever. The parent run records the concurrency, the resolved per-trial
+resources, and the cluster address actually connected to; each child run
+records the ID of the node its trial ran on.
+
+**Joining a cluster.** Start Ray on each machine (`ray start --head` on one,
+`ray start --address=<head>:6379` on the others), then either pass
+`ray_address="auto"` (or the head address) on a cluster node, set the
+`RAY_ADDRESS` environment variable, or submit the whole script with
+`ray job submit`. With no `ray_address` and no `RAY_ADDRESS`, a session
+always runs on a new local instance — even on a machine that belongs to a
+cluster — so joining is never accidental. Ray Client (`ray://...`)
+addresses are rejected: run the script on a cluster node or submit it as a
+job instead. For custom `ray.init(...)` options (a `runtime_env`, a
+namespace, logging), call `ray.init(...)` yourself before `fit` and leave
+`ray_address` unset; the search reuses the process's existing connection.
+Setting `ray_address` while the process is already connected (other than by
+an earlier `fit` with the same `ray_address`) fails `fit` instead of
+silently running on the wrong cluster; call `ray.shutdown()` first to switch. When the search connects to a
+cluster itself it ships `hpo_template` to the workers, but everything else —
+the same Python environment, and any modules that define your estimators or
+scorers — must already be installed on every node.
+
+**Storage across nodes.** With more than one node, per-trial results must
+land somewhere every node can read: set `storage_path` (and `tracking_uri`)
+to a shared location as described in "Shared storage". If several nodes are
+alive while trial results use local storage, `fit` warns and records the
+warning on the parent run. Without a shared `tracking_uri`, sessions from
+different machines don't see each other's parents and champions.
+
+**Threads and `n_jobs`.** Each trial's native thread pools (OpenMP, BLAS)
+are limited to its reserved CPU count, so concurrent trials don't
+oversubscribe a node. LightGBM's `n_jobs` left unset means "every core" to
+LightGBM itself, so trials resolve an unset `n_jobs` to the trial's CPU
+count — on the trial's internal clone only, so the recorded config and
+`best_estimator_` keep your value, and a thread count you set explicitly
+always wins. Other joblib-style `n_jobs` parameters are yours to size —
+keep them at or below the trial's `cpu`. The refits on the driver (the best
+estimator after `fit`, and the champion/challenger refits in `promote`)
+train one model at a time with no limit, using the whole driver machine.
+
 ## Running the demo
 
 The demo simulates monthly full data snapshots from the public Bike Sharing
