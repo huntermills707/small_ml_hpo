@@ -45,6 +45,7 @@ PARENT_ROLE_VALUE = "parent"
 
 SCORE_ERROR_TAG = "hpo.score_error"
 PROMOTION_ERROR_TAG = "hpo.promotion_error"
+WARNING_TAG = "hpo.warning"
 
 
 @dataclass
@@ -281,6 +282,9 @@ class ParentRunInfo:
     feature_schema: dict[str, str] | None = None
     artifact_location: str = ""  # resolved, normalized, redacted
     storage_path: str = ""  # resolved by Ray (RAY_STORAGE/default honored)
+    max_concurrent_trials: int = 4
+    resources_per_trial: str = ""  # canonical JSON of the resolved request
+    ray_address: str = ""  # GCS address actually connected to
 
 
 def open_parent(client: Any, experiment_id: str, info: ParentRunInfo) -> str:
@@ -327,6 +331,11 @@ def open_parent(client: Any, experiment_id: str, info: ParentRunInfo) -> str:
         client.log_param(run_id, "data_version", info.data_version)
         client.log_param(run_id, "artifact_location", info.artifact_location)
         client.log_param(run_id, "storage_path", info.storage_path)
+        client.log_param(run_id, "max_concurrent_trials",
+                         info.max_concurrent_trials)
+        client.log_param(run_id, "resources_per_trial",
+                         info.resources_per_trial)
+        client.log_param(run_id, "ray_address", info.ray_address)
         if info.data_label is not None:
             client.log_param(run_id, "data_label", info.data_label)
     except BaseException as exc:
@@ -466,6 +475,19 @@ def tag_child_runs(
         if run is None:
             continue
         client.set_tag(run.info.run_id, "hpo.outcome", record.outcome(max_iter))
+        # Node placement comes from the trial's own reports (design D7); a
+        # trial that failed before its first report has no known node.
+        node_id = None
+        node_ip = None
+        for result in reversed(record.results):
+            if node_id is None and result.get("node_id"):
+                node_id = result["node_id"]
+            if node_ip is None and result.get("node_ip"):
+                node_ip = result["node_ip"]
+        client.set_tag(run.info.run_id, "hpo.node_id",
+                       str(node_id) if node_id else "unknown")
+        if node_ip:
+            client.set_tag(run.info.run_id, "hpo.node_ip", str(node_ip))
         if record.steps is not None:
             client.set_tag(run.info.run_id, "hpo.training_length",
                            str(record.steps))

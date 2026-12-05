@@ -128,10 +128,3 @@ The search estimator SHALL support classifiers and classification scorers. A fit
 #### Scenario: Summary after promote
 - **WHEN** a search has been fitted and promoted, and `summary()` is called
 - **THEN** the printout includes the mode, data version, completed/pruned/failed counts, best validation score, both test scores and the decision
-
-### Requirement: Trial concurrency and resources
-The search estimator SHALL accept a maximum number of concurrent trials and per-trial CPU and memory reservations, named as in Ray. Each trial SHALL reserve those resources, and no more trials than the maximum SHALL run at once.
-
-#### Scenario: Two concurrent trials
-- **WHEN** a search runs with `max_concurrent_trials=2` and `resources_per_trial={"cpu": 2}`
-- **THEN** at most 2 trials run at once, each holding 2 CPUs

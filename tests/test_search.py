@@ -630,6 +630,198 @@ def test_invalid_trial_resources_rejected_before_recording(tmp_path):
     assert client.get_experiment_by_name("test_search") is None
 
 
+@pytest.mark.parametrize("resources, match", [
+    ({"cpus": 2}, "unknown resource 'cpus'"),
+    ({"gpu": 1}, "only CPU and memory"),
+    ({"cpu": 0}, "at least 1"),
+    ({"cpu": 1.5}, "whole number"),
+    ({"cpu": True}, "whole number"),
+    ({"memory": -1}, "non-negative"),
+    ({"memory": "4 gigs"}, "invalid memory size"),
+    ({"memory": 1.5}, "byte count or a size string"),
+    ("4GB", "must be a dict"),
+])
+def test_resources_per_trial_rejections_record_nothing(tmp_path, resources,
+                                                       match):
+    search = make_search(tmp_path, resources_per_trial=resources)
+    with pytest.raises(ValueError, match=match):
+        search.fit(*make_data())
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+def test_resources_per_trial_parameter_is_not_mutated(tmp_path):
+    resources = {"cpu": 1, "memory": "1GiB"}
+    search = make_search(tmp_path, resources_per_trial=resources, n_trials=1)
+    search.fit(*make_data())
+    assert search.get_params()["resources_per_trial"] == \
+        {"cpu": 1, "memory": "1GiB"}
+    assert search._resolved_resources == {"cpu": 1, "memory": 2**30}
+
+
+def test_ray_address_parameter_kept_and_cloned(tmp_path):
+    search = make_search(tmp_path, ray_address="auto")
+    assert search.get_params()["ray_address"] == "auto"
+    assert clone(search).ray_address == "auto"
+    assert make_search(tmp_path).ray_address is None
+
+
+@pytest.mark.parametrize("empty", ["", "   "])
+def test_empty_ray_address_rejected_before_recording(tmp_path, empty):
+    search = make_search(tmp_path, ray_address=empty)
+    with pytest.raises(ValueError, match="empty string"):
+        search.fit(*make_data())
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+def test_ray_client_address_rejected_before_recording(tmp_path):
+    search = make_search(tmp_path, ray_address="ray://head:10001")
+    with pytest.raises(ValueError, match="ray job submit"):
+        search.fit(*make_data())
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+def test_existing_ray_client_connection_rejected_before_recording(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr("ray.util.client.ray.is_connected", lambda: True)
+    search = make_search(tmp_path)
+    with pytest.raises(ValueError, match="ray job submit"):
+        search.fit(*make_data())
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+def test_infeasible_resources_rejected_before_recording(tmp_path):
+    search = make_search(tmp_path, resources_per_trial={"cpu": 10_000})
+    with pytest.raises(ValueError, match="10000 CPU"):
+        search.fit(*make_data())
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+class _ThreadProbeRegressor(BaseEstimator, RegressorMixin):
+    """Records the native thread limit seen inside every fit (design D6)."""
+
+    def __init__(self, log_path=None):
+        self.log_path = log_path
+
+    def fit(self, X, y):
+        import os
+
+        import threadpoolctl
+
+        pools = threadpoolctl.threadpool_info()
+        with open(self.log_path, "a") as f:
+            f.write(json.dumps({
+                "pid": os.getpid(),
+                "threads": max(p["num_threads"] for p in pools),
+            }) + "\n")
+        self._mean = float(np.mean(y))
+        return self
+
+    def predict(self, X):
+        return np.full(len(X), self._mean)
+
+
+def test_trials_limited_to_reserved_native_threads(tmp_path):
+    """Trials see their CPU reservation as the native thread limit; the
+    best-estimator refit and the promotion refits run unlimited on the
+    driver (spec: training threads match reserved CPUs)."""
+    import os
+
+    import threadpoolctl
+
+    log_path = tmp_path / "threads.jsonl"
+
+    def driver_limit():
+        return max(p["num_threads"] for p in threadpoolctl.threadpool_info())
+
+    X, y = make_data()
+    expected_driver = driver_limit()
+    common = dict(
+        estimator=_ThreadProbeRegressor(),
+        param_distributions={"log_path": CategoricalDistribution([str(log_path)])},
+        scoring="neg_root_mean_squared_error",
+        n_trials=2,
+        resources_per_trial={"cpu": 2},
+        model_name="thread_probe_champion",
+    )
+    first = make_search(tmp_path, **common).fit(X, y)
+    first.promote(X, y)
+    second = make_search(tmp_path, **common).fit(X, y)
+    second.promote(X, y)  # a champion exists: it is refit on the driver
+
+    entries = [json.loads(line) for line in log_path.read_text().splitlines()]
+    trial_entries = [e for e in entries if e["pid"] != os.getpid()]
+    driver_entries = [e for e in entries if e["pid"] == os.getpid()]
+    # 2 searches x 2 trials x 3 folds, each fit inside its trial's limit
+    assert len(trial_entries) == 12
+    assert all(e["threads"] == 2 for e in trial_entries)
+    # 2 best-estimator refits + 1 champion promotion refit
+    assert len(driver_entries) == 3
+    assert all(e["threads"] == expected_driver for e in driver_entries)
+    # the search never injected a thread setting into the estimator
+    assert set(second.best_estimator_.get_params()) == {"log_path"}
+
+
+class _ThreadRecordingLGBM(LGBMRegressor):
+    """A real LightGBM fit that records the num_threads its booster got."""
+
+    def __init__(self, log_path=None, n_jobs=None, **kwargs):
+        kwargs.setdefault("n_estimators", 10)
+        kwargs.setdefault("min_child_samples", 1)
+        kwargs.setdefault("verbosity", -1)
+        super().__init__(n_jobs=n_jobs, **kwargs)
+        self.log_path = log_path
+        self.n_jobs = n_jobs
+
+    def fit(self, X, y=None, **kwargs):
+        import os
+
+        super().fit(X, y, **kwargs)
+        with open(self.log_path, "a") as f:
+            f.write(json.dumps({
+                "pid": os.getpid(),
+                "num_threads": self.booster_.params.get("num_threads"),
+            }) + "\n")
+        return self
+
+
+def test_unset_lightgbm_threads_follow_the_reservation(tmp_path):
+    """LightGBM resolves an unset n_jobs to every physical core, overriding
+    OpenMP defaults; trials must still stay within their reservation."""
+    import os
+
+    from lightgbm.sklearn import _LGBMCpuCount
+
+    log_path = tmp_path / "lgbm_threads.jsonl"
+    X, y = make_data()
+    search = make_search(
+        tmp_path,
+        estimator=_ThreadRecordingLGBM(),
+        param_distributions={
+            "log_path": CategoricalDistribution([str(log_path)]),
+        },
+        n_trials=1,
+        resources_per_trial={"cpu": 2},
+    ).fit(X, y)
+    entries = [json.loads(line) for line in log_path.read_text().splitlines()]
+    trial_entries = [e for e in entries if e["pid"] != os.getpid()]
+    driver_entries = [e for e in entries if e["pid"] == os.getpid()]
+    assert len(trial_entries) == 3  # one fit per fold
+    assert all(e["num_threads"] == 2 for e in trial_entries)
+    # the best-estimator refit on the driver keeps LightGBM's own default
+    assert len(driver_entries) == 1
+    assert driver_entries[0]["num_threads"] == \
+        _LGBMCpuCount(only_physical_cores=True)
+    # the resolved value lived only on the trial clone
+    assert search.best_estimator_.n_jobs is None
+    assert "n_jobs" not in search.best_params_
+
+
 # --- storage locations (artifact-storage spec) ---------------------------------
 
 def test_storage_parameters_clone_and_get_params(tmp_path):

@@ -43,7 +43,7 @@ Each trial SHALL run entirely on a single node of the cluster. Concurrent trials
 - **THEN** two trials run at the same time, one on each node, and neither trial uses resources on the other node
 
 ### Requirement: Training threads match reserved CPUs
-Native thread pools (OpenMP and BLAS) used to train a trial's model SHALL be limited to the per-trial CPU count. The best estimator's refit and the models trained during promotion SHALL NOT be limited by it. The system SHALL NOT change the estimator's parameters to achieve this, and a thread count set explicitly on the estimator SHALL take precedence.
+Native thread pools (OpenMP and BLAS) used to train a trial's model SHALL be limited to the per-trial CPU count. The best estimator's refit and the models trained during promotion SHALL NOT be limited by it. The search SHALL NOT change the recorded config or the fitted best estimator's parameters to achieve this, and a thread count set explicitly on the estimator SHALL take precedence.
 
 #### Scenario: Threads follow reservation
 - **WHEN** a search with `resources_per_trial={"cpu": 3}` and an estimator that sets no thread count is fitted and promoted
@@ -53,8 +53,15 @@ Native thread pools (OpenMP and BLAS) used to train a trial's model SHALL be lim
 - **WHEN** the estimator sets its own thread count to 1 and the search reserves 3 CPUs per trial
 - **THEN** every trial trains with 1 thread
 
+### Requirement: Unset all-cores thread settings resolved per trial
+An estimator whose unset thread setting resolves to using every core (LightGBM's `n_jobs=None`, which LightGBM itself turns into an explicit all-cores `num_threads`) SHALL have that unset setting resolved to the trial's CPU count on the trial's internal clone only. Explicit settings, the recorded config and the driver refits SHALL be unaffected.
+
+#### Scenario: Unset LightGBM thread count follows the reservation
+- **WHEN** a search with `resources_per_trial={"cpu": 2}` and a LightGBM estimator whose `n_jobs` is left unset is fitted
+- **THEN** every trial's LightGBM fit trains with 2 threads, while the best estimator's refit on the driver and the registered config keep `n_jobs` unset
+
 ### Requirement: Cluster selection
-The search estimator SHALL accept an optional cluster address. `fit` SHALL use the process's existing connection to the tuning engine if there is one; otherwise it SHALL connect to the address parameter, else `RAY_ADDRESS`, else start a new local instance. With no address from either source, `fit` SHALL NOT join an existing cluster, even one this machine belongs to.
+The search estimator SHALL accept an optional cluster address. When no cluster address is set, `fit` SHALL use the process's existing connection to the tuning engine if there is one. With no existing connection, it SHALL connect to the address parameter, else `RAY_ADDRESS`, else start a new local instance. With no address from either source, `fit` SHALL NOT join an existing cluster, even one this machine belongs to.
 
 #### Scenario: Joining an existing cluster
 - **WHEN** a search with `ray_address="auto"` is fitted on a machine that is part of a running cluster, in a process with no existing connection
@@ -69,8 +76,19 @@ The search estimator SHALL accept an optional cluster address. `fit` SHALL use t
 - **THEN** the session runs its trials on a new local instance on this machine only, and the parent run records that local instance's address
 
 #### Scenario: Existing connection used
-- **WHEN** the user has connected to a cluster with their own options before calling `fit`
+- **WHEN** the user has connected to a cluster with their own options before calling `fit`, and no cluster address is set on the search
 - **THEN** the session runs its trials over that connection, and the parent run records that cluster's address
+
+### Requirement: Explicit address conflicts with an existing connection
+When a cluster address is set and the process already has a connection to the tuning engine that the search did not make for that same address, `fit` SHALL fail before anything is recorded instead of running on that connection.
+
+#### Scenario: Address conflicting with an existing connection
+- **WHEN** the user has connected to Ray themselves and a search with `ray_address="auto"` is fitted
+- **THEN** fitting fails with an error naming the existing connection's address and suggesting `ray_address=None` or shutting down Ray first, and nothing is recorded
+
+#### Scenario: Repeated fit with the same address
+- **WHEN** a search with `ray_address="auto"` is fitted twice in the same process
+- **THEN** the second fit reuses the connection the first fit made
 
 ### Requirement: Remote client connections rejected
 A remote-client address (`ray://`), from the address parameter or `RAY_ADDRESS`, and an existing remote-client connection SHALL be rejected when `fit` is called, before anything is recorded.
@@ -84,11 +102,11 @@ A remote-client address (`ray://`), from the address parameter or `RAY_ADDRESS`,
 - **THEN** fitting fails with the same error, and nothing is recorded
 
 ### Requirement: Infeasible reservations rejected before anything is recorded
-Before the session records anything, `fit` SHALL check that at least one live node can fit one trial's CPU and memory reservation. If none can, `fit` SHALL fail with an error stating the request and the largest node's capacity.
+Before the session records anything, `fit` SHALL check that at least one live node can fit one trial's CPU and memory reservation. If none can, `fit` SHALL fail with an error stating the request and the most CPUs and the most memory available on any live node.
 
 #### Scenario: Request larger than any node
 - **WHEN** every node has 8 CPUs and a search with `resources_per_trial={"cpu": 16}` is fitted
-- **THEN** fitting fails promptly with an error naming 16 requested CPUs and 8 available on the largest node, and no experiment or parent run is created
+- **THEN** fitting fails promptly with an error naming 16 requested CPUs and 8 as the most CPUs on any node, and no experiment or parent run is created
 
 ### Requirement: Resources recorded
 The parent run SHALL record the maximum concurrent trials, the resolved per-trial CPU count and memory, and the address of the cluster actually connected to, as reported by the tuning engine after connecting, including when an existing connection was reused. Each child run SHALL record the identifier of the node it ran on, as reported by the trial itself; a trial that failed before reporting any result SHALL record the node as unknown.

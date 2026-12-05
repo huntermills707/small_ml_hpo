@@ -337,6 +337,10 @@ def run_tuning(
             failure_config=dataclasses.replace(failure_config, fail_fast=True),
         )
 
+    # Always reserve explicitly, so the default is 1 CPU per trial rather
+    # than whatever Ray would infer (design D2's single-bundle placement).
+    # HPOSearchCV always passes its resolved dict; None is for direct callers.
+    resources = resources_per_trial or {"cpu": 1}
     trainable = tune.with_parameters(
         run_trial,
         estimator=estimator,
@@ -348,9 +352,9 @@ def run_tuning(
         stepwise=enable_pruning,
         return_train_score=return_train_score,
         error_score=np.nan if error_score is None else error_score,
+        trial_cpus=resources["cpu"],
     )
-    if resources_per_trial:
-        trainable = tune.with_resources(trainable, resources_per_trial)
+    trainable = tune.with_resources(trainable, resources)
 
     if mode_run == "greedy":
         # Exactly the seed configs, FIFO, no pruning (design D4).

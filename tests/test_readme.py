@@ -48,3 +48,30 @@ def test_readme_shared_storage_example_runs(tmp_path, monkeypatch):
         / "artifacts"
     assert (run_artifacts / "trials.jsonl").is_file()
     assert (tmp_path / "shared" / "ray-results").is_dir()
+
+
+def test_readme_concurrency_example_runs(tmp_path, monkeypatch):
+    # The first python block of "Concurrency and clusters" is the local
+    # example: max_concurrent_trials=2, resources_per_trial={"cpu": 1}.
+    text = README.read_text()
+    match = re.search(r"## Concurrency and clusters.*?```python\n(.*?)```",
+                      text, re.S)
+    assert match, "README has no python concurrency block"
+    code = match.group(1)
+    assert 'max_concurrent_trials=2' in code
+    assert 'resources_per_trial={"cpu": 1}' in code
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path}/mlflow.db")
+
+    from tests.test_search import DISTS, make_data, make_estimator
+
+    X, y = make_data()
+    namespace = {
+        "estimator": make_estimator(),
+        "param_distributions": dict(DISTS),
+        "X_train": X,
+        "y_train": y,
+    }
+    exec(compile(code, str(README), "exec"), namespace)
+    search = namespace["search"]
+    assert search.n_trials_ == 4
+    assert search.get_params()["resources_per_trial"] == {"cpu": 1}

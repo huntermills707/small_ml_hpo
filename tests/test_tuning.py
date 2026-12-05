@@ -70,7 +70,8 @@ def _run_config(tmp_path, name: str):
 def _tune(tmp_path, name, *, mode_run="fresh", seeds=(), n_trials=4,
           enable_pruning=False, max_iter=30, grace_period=10,
           reduction_factor=3, max_concurrent_trials=4, error_score=None,
-          n_startup_trials=0, recorder_extra=None, scorer=SCORER):
+          n_startup_trials=0, recorder_extra=None, scorer=SCORER,
+          resources_per_trial=None):
     X, y = _data()
     folds = _single_split(X) if enable_pruning else _cv_folds(X)
     callbacks = list(recorder_extra or [])
@@ -90,6 +91,7 @@ def _tune(tmp_path, name, *, mode_run="fresh", seeds=(), n_trials=4,
         grace_period=grace_period,
         reduction_factor=reduction_factor,
         max_concurrent_trials=max_concurrent_trials,
+        resources_per_trial=resources_per_trial,
         error_score=np.nan if error_score is None else error_score,
         run_config=run_config,
     )
@@ -329,6 +331,102 @@ def test_max_concurrent_trials_caps_overlap(tmp_path):
                         max_concurrent_trials=2, recorder_extra=[probe])
     assert len(recorder.records) == 6
     assert probe.max_active <= 2
+
+
+# --- trial resources and placement (trial-resources spec) ------------------------
+
+def test_trial_reservation_equals_resolved_resources(tmp_path, monkeypatch):
+    captured = []
+    real_with_resources = tune.with_resources
+
+    def spy(trainable, resources):
+        captured.append(dict(resources))
+        return real_with_resources(trainable, resources)
+
+    monkeypatch.setattr("ray.tune.with_resources", spy)
+    _tune(tmp_path, "reserved", n_trials=1,
+          resources_per_trial={"cpu": 2, "memory": 10**9})
+    assert captured == [{"cpu": 2, "memory": 10**9}]
+
+
+def test_default_reservation_is_one_cpu(tmp_path, monkeypatch):
+    captured = []
+    real_with_resources = tune.with_resources
+
+    def spy(trainable, resources):
+        captured.append(dict(resources))
+        return real_with_resources(trainable, resources)
+
+    monkeypatch.setattr("ray.tune.with_resources", spy)
+    _tune(tmp_path, "default_reserved", n_trials=1)
+    assert captured == [{"cpu": 1}]
+
+
+def test_every_recorded_result_carries_the_node_id(tmp_path):
+    _, recorder = _tune(tmp_path, "node_id", n_trials=2)
+    assert recorder.records
+    for rec in recorder.records:
+        assert rec.results
+        assert all(result.get("node_id") for result in rec.results)
+
+
+def test_failure_results_carry_the_node_id(tmp_path):
+    X, y = _data()
+    _, recorder = run_tuning(
+        mode_run="fresh",
+        estimator=Pipeline([("model", _FailingRegressor())]),
+        param_distributions={"model__fail": __import__("optuna").distributions
+                             .CategoricalDistribution(choices=(True,))},
+        X=X, y=y, folds=_cv_folds(X), scorer=SCORER,
+        n_trials=1, seeds=[], n_startup_trials=0, sampler_seed=1,
+        enable_pruning=False, max_iter=10, error_score=np.nan,
+        run_config=_run_config(tmp_path, "failing_node"),
+    )
+    (rec,) = recorder.records
+    assert rec.outcome(10) == "failed"
+    assert all(result.get("node_id") for result in rec.results)
+
+
+def test_trial_thread_defaults_resolve_only_unset_lightgbm_n_jobs():
+    """LightGBM's n_jobs=None means 'every physical core', overriding
+    threadpool_limits; the trial clone resolves it to the reservation.
+    Explicit settings and non-LightGBM n_jobs keep their meaning."""
+    from hpo_template.trainable import _resolve_trial_thread_settings
+
+    lgbm = LGBMRegressor()
+    _resolve_trial_thread_settings(lgbm, 2)
+    assert lgbm.get_params()["n_jobs"] == 2
+
+    explicit = LGBMRegressor(n_jobs=1)
+    _resolve_trial_thread_settings(explicit, 2)
+    assert explicit.get_params()["n_jobs"] == 1
+
+    pipe = StepwisePipeline([
+        ("scale", StandardScaler()),
+        ("model", LGBMRegressor()),
+    ])
+    _resolve_trial_thread_settings(pipe, 3)
+    assert pipe.named_steps["model"].get_params()["n_jobs"] == 3
+
+    from sklearn.ensemble import RandomForestRegressor
+
+    forest = RandomForestRegressor(n_estimators=1)
+    _resolve_trial_thread_settings(forest, 2)
+    # joblib semantics: None already means one worker; leave it alone
+    assert forest.get_params()["n_jobs"] is None
+
+
+def test_lightgbm_detection_does_not_depend_on_private_hook(monkeypatch):
+    """LightGBM estimators are recognized by type, so a rename of LightGBM's
+    private _process_n_jobs can't silently disable the trial resolution."""
+    import lightgbm
+
+    from hpo_template.trainable import _resolve_trial_thread_settings
+
+    monkeypatch.delattr(lightgbm.LGBMModel, "_process_n_jobs", raising=False)
+    lgbm = LGBMRegressor()
+    _resolve_trial_thread_settings(lgbm, 2)
+    assert lgbm.get_params()["n_jobs"] == 2
 
 
 def test_full_length_stepwise_trial_records_best_score(tmp_path):
