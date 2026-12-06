@@ -397,3 +397,7 @@ uv run pytest
 The demo tests use the cached dataset in `demo/data/` when it exists and
 download it otherwise. On a clean checkout with no network they are skipped,
 not failed.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

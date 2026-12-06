@@ -3,6 +3,7 @@ name = "hpo-template"
 version = "0.1.0"
 description = "Small-data HPO template: Ray Tune + Optuna (TPE/ASHA) + MLflow, with fresh / warm / greedy retraining modes and champion-challenger promotion"
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.13,<3.14"
 # The code and tests are written against Ray 2.60's trainable/reporting
 # behavior and MLflow 3.x's client API; keep the bounds tight so a library
