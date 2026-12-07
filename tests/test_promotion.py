@@ -4,6 +4,7 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,8 +14,9 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from hpo_template import promotion, tracking
+from hpo_template import promotion, tracking, tuning
 from hpo_template.stepwise import StepwisePipeline
+from tests.conftest import good_config
 from tests.test_search import (
     DISTS,
     make_clf_data,
@@ -32,6 +34,42 @@ def search_kw(tmp_path, **kw):
     # one trial: these tests are about the registry, not the search
     kw.setdefault("n_trials", 1)
     return kw
+
+
+@pytest.fixture
+def in_process_tuning():
+    """Replace Ray scheduling and trial execution with one completed trial.
+
+    The rest of ``fit`` (parent run, trials table, refit, promotion
+    snapshot) and all of ``promote`` run for real against a real store.
+    For tests of the registry state machine, not of the search. No child
+    runs are recorded.
+    """
+    sessions = []
+
+    def run_tuning(*, folds, **_):
+        recorder = tuning.TrialRecorder()  # the real record format
+        trial = SimpleNamespace(trial_id=f"fake{len(sessions):04d}",
+                                config=good_config())
+        recorder.on_trial_start(0, [], trial)
+        recorder.on_trial_result(0, [], trial, {
+            "score": -1.0, "split_scores": [-1.0] * len(folds),
+            "outcome": "completed",
+        })
+        sessions.append(trial)
+        return None, recorder
+
+    # not the monkeypatch fixture: tests call monkeypatch.undo() to lift
+    # their injected failures, which must leave the double in place
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("hpo_template.cluster.connect",
+                      lambda address: "in-process")
+        patch.setattr("hpo_template.cluster.check_feasible",
+                      lambda resources: None)
+        patch.setattr("hpo_template.cluster.alive_nodes", lambda: [])
+        patch.setattr("hpo_template.tuning.run_tuning", run_tuning)
+        yield sessions
+    assert sessions, "the in-process tuning double was never used"
 
 
 def test_beats_margin_maximize():
@@ -62,12 +100,14 @@ def test_same_named_class_from_another_module_is_a_different_identity():
         promotion.estimator_identity(theirs)
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_fit_without_promote_leaves_registry_unchanged(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
     assert s._client.search_model_versions(f"name='{MODEL}'") == []
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_promote_without_model_name_fails(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path).fit(X, y)  # no model_name
@@ -143,6 +183,7 @@ def test_champion_retained_within_margin_still_gains_version(tmp_path):
     assert json.loads(tags["config"])["model__random_state"] is not None
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_second_promote_fails_without_changing_registry(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -255,6 +296,7 @@ def test_failed_promote_keeps_parent_finished_and_usable(tmp_path):
     assert loaded.rows
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_promote_refits_champion_on_the_fit_data(tmp_path):
     X, y = make_data()
     s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -284,6 +326,7 @@ def test_registered_classifier_predicts_string_labels(tmp_path):
     assert set(predictions) <= {"no", "yes"}
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_champion_without_config_tag_fails_loudly(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -347,6 +390,7 @@ def test_overlapping_promotions_are_serialized(tmp_path):
     assert len(versions) == 2
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_promote_rejects_mutated_fit_data(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -356,6 +400,7 @@ def test_promote_rejects_mutated_fit_data(tmp_path):
     assert s._client.search_model_versions(f"name='{MODEL}'") == []
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_nan_challenger_score_blocks_promotion(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -365,6 +410,7 @@ def test_nan_challenger_score_blocks_promotion(tmp_path):
     assert s._client.search_model_versions(f"name='{MODEL}'") == []
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_promotion_uses_fitted_estimator_snapshot(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -378,6 +424,7 @@ def test_promotion_uses_fitted_estimator_snapshot(tmp_path):
     assert tags["estimator_identity"] == fitted_identity
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_pending_version_lookup_failure_prevents_new_registration(
     tmp_path, monkeypatch
 ):
@@ -400,6 +447,7 @@ def test_pending_version_lookup_failure_prevents_new_registration(
     assert not created
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_retry_resumes_pending_version_before_config_tag_write(
     tmp_path, monkeypatch
 ):
@@ -510,6 +558,7 @@ def test_concurrent_champion_change_fails_loudly(tmp_path, monkeypatch):
     assert "champion_version" not in run.data.params
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_first_promotion_race_fails_loudly(tmp_path, monkeypatch):
     X, y = make_data()
     s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -531,6 +580,7 @@ def test_first_promotion_race_fails_loudly(tmp_path, monkeypatch):
     assert tags[promotion.PROMOTION_STATUS_TAG] == "conflict"
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_foreign_champion_during_promotion_is_a_conflict(tmp_path, monkeypatch):
     X, y = make_data()
     s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -549,6 +599,7 @@ def test_foreign_champion_during_promotion_is_a_conflict(tmp_path, monkeypatch):
         s2.promote(X, y)
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_no_contention_records_no_conflict(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -562,6 +613,7 @@ def test_no_contention_records_no_conflict(tmp_path):
     assert run.data.params["promotion_decision"] == outcome.decision
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_promote_after_conflict_fails_without_registry_change(
     tmp_path, monkeypatch
 ):
@@ -596,6 +648,7 @@ def test_promote_after_conflict_fails_without_registry_change(
         MODEL, "champion").version == alias_before
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_failed_conflict_write_is_completed_by_the_next_promote(
     tmp_path, monkeypatch
 ):
@@ -640,6 +693,7 @@ def test_failed_conflict_write_is_completed_by_the_next_promote(
     assert len(client.search_model_versions(f"name='{MODEL}'")) == 3
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_restored_pre_conflict_session_cannot_resume_conflicted_version(
     tmp_path, monkeypatch
 ):
@@ -682,6 +736,7 @@ def _race_to_runnable_champion(search, monkeypatch):
     race_alias_move(search, monkeypatch, move_alias)
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_restored_session_rejected_when_conflict_marking_never_committed(
     tmp_path, monkeypatch
 ):
@@ -721,6 +776,7 @@ def test_restored_session_rejected_when_conflict_marking_never_committed(
     assert tags[promotion.CONFLICT_TAG] == "baseline=1,current=3"
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_restored_session_recovers_detected_conflict_versions(
     tmp_path, monkeypatch
 ):
@@ -755,6 +811,7 @@ def test_restored_session_recovers_detected_conflict_versions(
     assert run.data.tags[promotion.CONFLICT_TAG] == "baseline=1,current=3"
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_conflict_replay_stays_on_the_conflicted_model(tmp_path, monkeypatch):
     """Changing model_name after a conflict must not mark another model's
     version; the replay targets the model the conflict happened on."""
@@ -776,6 +833,7 @@ def test_conflict_replay_stays_on_the_conflicted_model(tmp_path, monkeypatch):
         promotion.PROMOTION_STATUS_TAG] == "conflict"
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_retry_after_committed_alias_does_not_rewrite_metadata(
     tmp_path, monkeypatch
 ):
@@ -806,6 +864,7 @@ def test_retry_after_committed_alias_does_not_rewrite_metadata(
     assert before["decision"] == promotion.DECISION_FIRST
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_string_version_numbers_from_rest_store_are_not_a_conflict(
     tmp_path, monkeypatch
 ):
