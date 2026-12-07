@@ -514,3 +514,53 @@ def test_ensure_experiment_converts_plain_local_path_to_file_uri(
     # the same plain path still matches the created experiment
     assert tracking.ensure_experiment(client, "runs_prefix", "runs:v1/x") == \
         exp_id
+
+
+# --- concurrent creation of a new experiment (external-platform-targets 2.1) ----
+
+def test_concurrent_creation_shares_one_experiment(client, monkeypatch):
+    """Two sessions starting on the same new experiment both get its ID."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    real_get = client.get_experiment_by_name
+    barrier = threading.Barrier(2)
+    calls = threading.local()
+
+    def racing_get(name):
+        # Hold both threads at their first lookup so both see "no
+        # experiment" and race into create_experiment.
+        if not getattr(calls, "seen", False):
+            calls.seen = True
+            barrier.wait(timeout=10)
+            return None
+        return real_get(name)
+
+    monkeypatch.setattr(client, "get_experiment_by_name", racing_get)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ids = list(pool.map(
+            lambda _: tracking.ensure_experiment(client, "raced_exp"),
+            range(2),
+        ))
+    assert ids[0] == ids[1]
+    assert real_get("raced_exp").experiment_id == ids[0]
+
+
+def test_racing_creation_with_different_location_fails(client, tmp_path,
+                                                       monkeypatch):
+    """The loser of a creation race still gets the two-locations error."""
+    tracking.ensure_experiment(client, "raced_exp", str(tmp_path / "a"))
+    real_get = client.get_experiment_by_name
+
+    def get_then_real(name):
+        # first call (the pre-check) sees nothing; the re-fetch after
+        # RESOURCE_ALREADY_EXISTS sees the winner
+        get_then_real.calls += 1
+        return None if get_then_real.calls == 1 else real_get(name)
+
+    get_then_real.calls = 0
+    monkeypatch.setattr(client, "get_experiment_by_name", get_then_real)
+    with pytest.raises(ValueError, match="experiment_name") as exc:
+        tracking.ensure_experiment(client, "raced_exp", str(tmp_path / "b"))
+    assert str(tmp_path / "a") in str(exc.value)
+    assert str(tmp_path / "b") in str(exc.value)

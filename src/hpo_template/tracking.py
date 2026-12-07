@@ -34,6 +34,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from mlflow.exceptions import MlflowException
 
 from hpo_template import storage
 from hpo_template.seeds import SessionMeta, TrialRow, canonical_config
@@ -83,18 +84,34 @@ def ensure_experiment(client: Any, name: str,
     existing experiment must match a requested ``artifact_location`` (after
     normalizing local paths to absolute ``file:`` URIs), or the session is
     rejected before anything is recorded.
+
+    Two sessions starting on the same new experiment at once both use the
+    one that ends up created (design D9): a lost creation race is not an
+    error, and the winner's artifact location is checked like any other
+    existing experiment's.
     """
     experiment = client.get_experiment_by_name(name)
     if experiment is None:
-        if artifact_location is not None:
-            # A plain local path goes to MLflow as an absolute file: URI:
-            # MLflow rejects locations that collide with its own scheme
-            # prefixes (e.g. a POSIX directory named "runs:v1").
-            return client.create_experiment(
-                name,
-                artifact_location=storage.normalize_location(artifact_location),
-            )
-        return client.create_experiment(name)
+        try:
+            if artifact_location is not None:
+                # A plain local path goes to MLflow as an absolute file:
+                # URI: MLflow rejects locations that collide with its own
+                # scheme prefixes (e.g. a POSIX directory named "runs:v1").
+                return client.create_experiment(
+                    name,
+                    artifact_location=storage.normalize_location(
+                        artifact_location),
+                )
+            return client.create_experiment(name)
+        except MlflowException as exc:
+            if str(getattr(exc, "error_code", "")) != \
+                    "RESOURCE_ALREADY_EXISTS":
+                raise
+            # Another session created the experiment while this one was
+            # starting; fall through to the artifact-location check.
+            experiment = client.get_experiment_by_name(name)
+            if experiment is None:
+                raise
     if artifact_location is not None:
         existing = experiment.artifact_location
         if storage.normalize_location(existing) != \

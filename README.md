@@ -206,6 +206,51 @@ decision "promoted without baseline". Each fitted search can be promoted
 once; failures are recorded on the parent run (`hpo.promotion_error`) without
 changing its completed status.
 
+### Promotion concurrency
+
+Every registered version records the champion it was compared against in its
+`baseline_champion_version` tag (`none` for a first promotion or a promotion
+without baseline), so the champion history can be audited.
+
+Promotions of the same model started by processes that **share a local
+temporary directory** (in practice, the same machine or container) are
+serialized by a local lock: one promotion finishes before the next reads the
+champion.
+
+The library does **not** coordinate promotions started by **independent
+drivers** (separate machines, containers or pods). Running at most one
+promotion of a model at a time is the job of whatever schedules the
+sessions, for example:
+
+```yaml
+# Kubernetes CronJob
+spec:
+  concurrencyPolicy: Forbid
+```
+
+```python
+# Databricks Jobs
+{"max_concurrent_runs": 1}
+```
+
+```python
+# Airflow DAG
+DAG(..., max_active_runs=1)
+```
+
+As a safety net, promotion re-reads the champion after its comparison and
+before recording its decision or moving the alias. If another session
+changed the champion in between, promotion raises
+`hpo_template.promotion.ConcurrentPromotionError`: the champion is left
+unchanged, no decision is recorded on the run, the run is tagged
+`hpo.promotion_conflict`, and the version this promotion registered stays in
+the registry marked `hpo.promotion_status=conflict` (its `decision` tag
+reads "not promoted: concurrent promotion"). A conflicted session cannot be
+promoted again — re-fit the search on the current data and promote the new
+session. A few milliseconds remain between the re-check and the alias update
+(MLflow has no compare-and-set on aliases), which is why scheduler
+serialization is the contract and the re-check only a safety net.
+
 ## Tracking
 
 Every session is one parent run (parameters, search-space definition and
@@ -234,8 +279,9 @@ search = HPOSearchCV(
 search.fit(X_train, y_train)
 ```
 
-Only **local storage** is supported and tested: plain paths and `file:`
-URIs. Sharing state across machines therefore means a filesystem mounted at
+**Local storage** (plain paths and `file:` URIs) and **S3-API object
+storage** (`s3://` URIs) are supported and tested. Local storage needs no
+setup; sharing state across machines with it means a filesystem mounted at
 the same path on every machine (e.g. NFS). Shared artifact storage alone is
 not enough either: sessions on different machines also need a shared
 `tracking_uri` (e.g. a tracking server).
@@ -243,26 +289,48 @@ not enough either: sessions on different machines also need a shared
 An experiment's artifact location is fixed when the experiment is created;
 to store artifacts elsewhere, use a new `experiment_name`.
 
-Remote backends (object stores and the like) are an **unsupported, untested
-extension point**: one registration makes `fit` accept and check a URI
-scheme, while MLflow and Ray still do the actual I/O through their own
-backends. Register S3 before `fit`:
+**S3-API storage** works out of the box for both parameters — against AWS
+or any S3-compatible service:
+
+```python
+search = HPOSearchCV(
+    estimator,
+    param_distributions,
+    artifact_location="s3://mlflow/hpo",        # MLflow artifacts
+    storage_path="s3://ray-results/hpo",        # Ray Tune trial results
+)
+```
+
+The endpoint (for a service other than AWS) and the credentials come only
+from the standard AWS environment and credential chain — `AWS_ENDPOINT_URL`,
+`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, instance roles and so on —
+never from the URI or a search parameter, so the same URI addresses the
+same bucket on any S3-API service. Trial-results storage needs nothing
+beyond Ray itself (pyarrow); an `s3://` **artifact location** additionally
+needs `boto3`, available as the `s3` extra (`uv sync --extra s3` /
+`pip install 'hpo-template[s3]'`).
+
+Other schemes remain an **unsupported, untested extension point**: one
+registration makes `fit` accept and check a URI scheme, while MLflow and
+Ray still do the actual I/O through their own backends. `gs` needs `gcsfs`,
+`wasbs` needs `azure-storage-blob`, `abfss` needs
+`azure-storage-file-datalake`, and `mlflow-artifacts` needs no client
+package:
 
 ```python
 from hpo_template.storage import StorageBackend, register_backend
 
-register_backend(StorageBackend("s3", client_module="boto3", package="boto3"))
+register_backend(StorageBackend("gs", client_module="gcsfs", package="gcsfs"))
 search = HPOSearchCV(estimator, param_distributions,
-                     artifact_location="s3://my-bucket/hpo")
+                     artifact_location="gs://my-bucket/hpo")
 ```
 
-Other schemes follow the same pattern: `gs` needs `gcsfs`, `wasbs` needs
-`azure-storage-blob`, `abfss` needs `azure-storage-file-datalake`, and
-`mlflow-artifacts` needs no client package. Run a small smoke session
-against a new backend before a large one. For `storage_path`, Ray only
-resolves schemes `pyarrow.fs` supports (e.g. `s3`, `gs`, `hdfs`), whatever
-is registered. `RAY_STORAGE`, when it supplies the trial-results storage,
-is checked like `storage_path`.
+Registering a scheme that is already built in (e.g. `s3`) replaces the
+built-in backend. Run a small smoke session against a new backend before a
+large one. For `storage_path`, Ray only resolves schemes `pyarrow.fs`
+supports (e.g. `s3`, `gs`, `hdfs`), whatever is registered. `RAY_STORAGE`,
+when it supplies the trial-results storage, is checked and recorded like
+`storage_path`.
 
 Credentials never go in the URI (user info and query strings are rejected,
 and never recorded): each backend reads them from its standard environment
@@ -359,8 +427,9 @@ uv run python demo/run_demo.py
 ```
 
 Each session prints its summary (mode requested and run, data version, trial
-outcomes, best validation score, test scores, promotion decision). The
-walkthrough writes a fresh tracking store and registry to `./demo_runs/`:
+outcomes, best validation score, test scores, promotion decision). With no
+environment set, the walkthrough writes a fresh tracking store and registry
+to `./demo_runs/`:
 
 ```bash
 uv run mlflow ui --backend-store-uri sqlite:///$PWD/demo_runs/mlflow.db
@@ -369,6 +438,165 @@ uv run mlflow ui --backend-store-uri sqlite:///$PWD/demo_runs/mlflow.db
 The demo script also shows the sliding-window preprocessing example (off by
 default): pass `sliding_window_months=6` to keep only the most recent 6
 months before splitting.
+
+### External targets, flags and namespaces
+
+The demo takes its targets from the same environment variables the search
+honors — nothing in the demo code names a platform:
+
+- `MLFLOW_TRACKING_URI`: the tracking store. When set, existing data is
+  never deleted; when unset, a fresh local SQLite store is created as above.
+- `RAY_STORAGE`: where Ray Tune writes per-trial results (e.g.
+  `s3://ray-results/hpo`).
+- `RAY_ADDRESS`: the Ray cluster trials run on; unset starts a local
+  instance.
+
+```bash
+MLFLOW_TRACKING_URI=http://127.0.0.1:5000 \
+RAY_STORAGE=s3://ray-results/hpo \
+AWS_ENDPOINT_URL=http://127.0.0.1:8333 \
+uv run python demo/run_demo.py --namespace myrun
+```
+
+Trial settings are flags: `--n-trials` (trial budget), `--step-budget`
+(ASHA step budget), `--max-concurrent-trials` and `--cpus-per-trial` (e.g.
+`--max-concurrent-trials 2 --cpus-per-trial 2` fills two 2-CPU workers).
+Unset flags keep the defaults.
+
+Every run has a **namespace** (`--namespace`, generated and printed when
+omitted; letters, digits, `_`, `.`, `-` only) that names its experiment
+(`bike_sharing_<namespace>`) and registered model
+(`bike_sharing_champion_<namespace>`), so walkthrough runs sharing one
+tracking store never see each other's sessions or champions.
+
+`--session N` runs a single session (1–4) instead of the whole walkthrough,
+finding its parent sessions in the tracking store by namespace — this is how
+the walkthrough runs as separate jobs on a cluster:
+
+```bash
+for n in 1 2 3 4; do
+  MLFLOW_TRACKING_URI=http://127.0.0.1:5000 \
+  uv run python demo/run_demo.py --session $n --namespace myrun
+done
+```
+
+Each parent must resolve to exactly one finished session of that namespace;
+a missing or duplicated parent fails before anything is fitted.
+
+## Running on external platforms
+
+The cluster, the object store and the tracking server are external targets:
+the library and the demo reach them only through the search parameters and
+environment variables described above, and everything platform-specific
+lives under `deploy/` (never under `src/`). A **profile** — a set of
+environment variables — describes one target, so switching platforms is a
+configuration change, never a code change.
+
+### The local distributed test environment
+
+`deploy/kind/` brings up a realistic stand-in for a real deployment on one
+machine with Docker: a [kind](https://kind.sigs.k8s.io/) (Kubernetes-in-
+Docker) cluster with the [KubeRay](https://ray-project.github.io/kuberay/)
+operator (KubeRay is also how Kubeflow runs Ray), an S3-API object store,
+Postgres, and an MLflow tracking server whose metadata is in Postgres and
+whose artifacts are served from the object store. Needs `docker`, `kind`,
+`kubectl` and `helm`:
+
+```bash
+deploy/kind/up.sh    # safe to re-run; deploy/kind/down.sh removes everything
+```
+
+Two committed profiles describe it (their credentials are throwaway and
+exist only inside the loopback-only cluster):
+
+- `deploy/profiles/kind.cluster.env` — in-cluster endpoints; `up.sh` turns
+  it into the ConfigMap and Secret the pods run with.
+- `deploy/profiles/kind.host.env` — loopback endpoints
+  (`http://127.0.0.1:5000` for MLflow, `:8333` for the object store), for
+  running the walkthrough or the `k8s` tests from the host.
+
+The driver and every Ray node run one image (`deploy/image/Dockerfile`)
+built from `uv.lock`, with the demo dataset baked in, so no pod needs
+internet access. Each session runs as a **RayJob with its own RayCluster**
+(`deploy/kind/submit.py`), so sessions share state only through the
+tracking server and the object store — exactly like independent scheduled
+runs. Only the Ray **head** (the driver, which syncs trial directories) and
+the **MLflow server** are started with object-store credentials; worker pods
+are not. This is not credential isolation: Ray Tune copies the driver's
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and session-token variables
+into the runtime environment of every trial actor (Ray 2.60.1,
+`ray/tune/execution/class_cache.py`), so trial processes on workers receive
+the head's credentials. Give the driver a key scoped to the buckets the
+sessions use.
+
+Run the walkthrough against its services from the host — tracking and
+trial results go to the cluster's MLflow server and object store, but the
+trials run in a local Ray instance on the host (the host profile sets no
+`RAY_ADDRESS`):
+
+```bash
+set -a; . deploy/profiles/kind.host.env; set +a
+uv run python demo/run_demo.py --namespace myrun \
+  --max-concurrent-trials 2 --cpus-per-trial 2
+```
+
+or, to run the trials on the cluster's Ray workers, as four separate
+RayJobs (one session per cluster):
+
+```bash
+for n in 1 2 3 4; do
+  uv run python deploy/kind/submit.py --name hpo-myrun-s$n \
+    --session $n --namespace myrun --n-trials 4 --step-budget 20 || break
+done
+```
+
+The `k8s`-marked tests (`uv run pytest -m k8s`) run the walkthrough this
+way and force two jobs to promote the same model at once; they are skipped
+when the environment is not up (with `K8S_REQUIRE_ENVIRONMENT=1` they fail
+instead). `.github/workflows/k8s.yml` runs them, in that strict mode, on a
+manually triggered GitHub Actions job.
+
+### Swapping platforms
+
+Nothing above is specific to kind:
+
+- **Bare-metal Ray**: copy `deploy/profiles/bare-metal.env.example` to
+  your own (git-ignored) profile with your endpoints and credentials. A Ray
+  job inherits the environment of the Ray processes, not of the shell that
+  runs `ray job submit`, so load the profile where the cluster starts —
+  the whole profile on the head (it runs the driver), the profile without
+  the two `AWS_*` credential variables on workers, as in the RayJob — then
+  submit the same entrypoint the RayJob uses. Leaving the keys off the
+  workers does not keep them off: Ray Tune forwards the head's `AWS_*`
+  credentials to every trial actor, wherever it runs (see above), so scope
+  the key to the sessions' buckets:
+
+  ```bash
+  # on the head node
+  set -a; . deploy/profiles/bare-metal.env; set +a
+  ray start --head
+  # on each worker node: the profile minus AWS_ACCESS_KEY_ID and
+  # AWS_SECRET_ACCESS_KEY, then
+  ray start --address=<head>:6379
+  # from anywhere
+  ray job submit --address http://<head>:8265 -- \
+    python -m demo.run_demo --session 1 --namespace myrun
+  ```
+- **AWS S3 or another S3-API store**: drop `AWS_ENDPOINT_URL` from the
+  profile (AWS) or point it at your service, and put the real credentials
+  in the standard AWS variables. Against the local environment, replacing
+  the object store is one overlay (`deploy/kind/objectstore/`) plus the
+  endpoint in the two profiles — the Service name `objectstore` and every
+  bucket stay the same.
+- **A production MLflow server**: any server the `MLFLOW_TRACKING_URI`
+  reaches; with `--serve-artifacts` clients need no object-store
+  credentials for artifacts.
+
+The promotion concurrency contract (see "Promotion") applies to all of
+these: serialize promotions of one model in your scheduler. The re-check
+is only a safety net — a race it detects fails loudly instead of silently
+replacing a newer champion, but two promotions can still both pass it in
+the few milliseconds before the alias update.
 
 ## Migrating from the CLI template
 

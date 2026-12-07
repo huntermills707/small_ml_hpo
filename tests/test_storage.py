@@ -2,6 +2,8 @@
 
 import logging
 import os
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -193,3 +195,61 @@ def test_mlflow_artifacts_scheme_needs_registration(registry):
         storage.check("mlflow-artifacts:/1", None)
     storage.register_backend(storage.StorageBackend("mlflow-artifacts"))
     storage.check("mlflow-artifacts:/1", None)
+
+
+# --- built-in S3-API storage (external-platform-targets tasks 1.1/1.3) ----------
+
+def test_s3_trial_storage_passes_with_no_registration():
+    storage.check(None, "s3://ray-results/hpo")
+
+
+def test_s3_artifact_location_without_boto3_fails_naming_extra(
+    monkeypatch, tmp_path
+):
+    # Even with the s3 extra installed, simulate its absence.
+    monkeypatch.setitem(sys.modules, "boto3", None)
+    with pytest.raises(ValueError) as exc:
+        storage.check("s3://mlflow/hpo", None)
+    assert "boto3" in str(exc.value)
+    assert "hpo-template[s3]" in str(exc.value)
+
+    # Nothing is recorded: the failure happens before the experiment exists.
+    from tests.test_search import make_data, make_search
+
+    search = make_search(tmp_path, artifact_location="s3://mlflow/hpo")
+    with pytest.raises(ValueError, match="hpo-template\\[s3\\]"):
+        search.fit(*make_data())
+    from hpo_template import tracking
+
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name(search.experiment_name) is None
+
+
+def test_s3_artifact_location_with_boto3_passes(monkeypatch):
+    monkeypatch.setitem(sys.modules, "boto3", types.ModuleType("boto3"))
+    storage.check("s3://mlflow/hpo", None)
+
+
+def test_user_registration_replaces_builtin_s3(registry):
+    storage.register_backend(
+        storage.StorageBackend("s3", artifact_location=False)
+    )
+    with pytest.raises(ValueError, match="artifact_location"):
+        storage.check("s3://mlflow/hpo", None)
+    storage.check(None, "s3://ray-results/hpo")
+
+
+def test_s3_endpoint_in_uri_rejected_as_query_string():
+    with pytest.raises(ValueError, match="credentials") as exc:
+        storage.check(None, "s3://ray-results/hpo?endpoint_override=objectstore:8333")
+    assert "environment" in str(exc.value)
+
+
+def test_recorded_s3_location_carries_no_endpoint_or_credentials(monkeypatch):
+    monkeypatch.setitem(sys.modules, "boto3", types.ModuleType("boto3"))
+    for uri in ("s3://ray-results/hpo",
+                "s3://key:secret@ray-results/hpo?endpoint_override=x:8333"):
+        recorded = storage.redact(storage.normalize_location(uri))
+        assert "secret" not in recorded
+        assert "endpoint" not in recorded
+        assert "8333" not in recorded

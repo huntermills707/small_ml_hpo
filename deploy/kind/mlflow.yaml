@@ -1,0 +1,76 @@
+# The MLflow tracking server: Postgres metadata, artifacts served from the
+# object store through --serve-artifacts, so clients need only
+# MLFLOW_TRACKING_URI. The object-store endpoint comes from the profile
+# ConfigMap (AWS_ENDPOINT_URL); the credentials from the Secret.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mlflow
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mlflow
+  template:
+    metadata:
+      labels:
+        app: mlflow
+    spec:
+      containers:
+      - name: mlflow
+        image: hpo-mlflow-server:local
+        imagePullPolicy: IfNotPresent
+        args:
+        - mlflow
+        - server
+        - --host
+        - 0.0.0.0
+        - --port
+        - "5000"
+        - --backend-store-uri
+        - postgresql+psycopg2://mlflow:mlflow-throwaway@postgres:5432/mlflow
+        - --artifacts-destination
+        - s3://mlflow
+        - --serve-artifacts
+        - --workers
+        - "2"
+        # Host-header allowlist (DNS-rebinding protection): pods reach the
+        # server as http://mlflow:5000, the host through the loopback
+        # NodePort as http://127.0.0.1:5000 (or localhost).
+        - --allowed-hosts
+        - "mlflow,mlflow:5000,127.0.0.1,127.0.0.1:5000,localhost,localhost:5000"
+        envFrom:
+        - configMapRef:
+            name: hpo-profile
+        - secretRef:
+            name: hpo-aws
+        ports:
+        - containerPort: 5000
+        resources:
+          requests:
+            cpu: 250m
+            memory: 512Mi
+          limits:
+            cpu: "2"
+            memory: 3Gi
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 5000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mlflow
+spec:
+  type: NodePort
+  selector:
+    app: mlflow
+  ports:
+  - port: 5000
+    targetPort: 5000
+    nodePort: 30500

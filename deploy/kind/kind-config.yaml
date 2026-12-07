@@ -1,0 +1,18 @@
+# One-node kind cluster for the local distributed test environment.
+# The MLflow and object-store NodePorts are mapped to loopback host ports
+# only, so the environment is unreachable from other machines.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  extraPortMappings:
+  # MLflow tracking server (Service mlflow, NodePort 30500)
+  - containerPort: 30500
+    hostPort: 5000
+    listenAddress: 127.0.0.1
+    protocol: TCP
+  # S3-API object store (Service objectstore, NodePort 30833)
+  - containerPort: 30833
+    hostPort: 8333
+    listenAddress: 127.0.0.1
+    protocol: TCP

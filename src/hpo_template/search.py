@@ -110,9 +110,13 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
       connection (one the search did not make for that same address) fails
       ``fit``. Ray Client (``ray://``) addresses are not supported.
 
-    Plain paths and ``file:`` URIs (local or shared-mount storage) work out
-    of the box; any other scheme needs a backend registered with
-    ``hpo_template.storage.register_backend`` before ``fit``.
+    Plain paths, ``file:`` URIs (local or shared-mount storage) and
+    ``s3://`` URIs (S3-API object storage) work out of the box; any other
+    scheme needs a backend registered with
+    ``hpo_template.storage.register_backend`` before ``fit``. For ``s3://``,
+    the endpoint and credentials come from the standard AWS environment and
+    credential chain (e.g. ``AWS_ENDPOINT_URL``, ``AWS_*``); an ``s3://``
+    ``artifact_location`` additionally needs boto3 (the ``s3`` extra).
     """
 
     def __init__(
@@ -203,7 +207,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
             "_best_training_length", "_scorer_description",
             "_promotion_snapshot", "_test_digests", "_score_calls",
             "_last_test_score", "_promoted", "_promotion_outcome",
-            "_resolved_resources",
+            "_promotion_conflict", "_resolved_resources",
         ):
             self.__dict__.pop(name, None)
 
@@ -418,10 +422,16 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
             client.get_experiment(experiment_id).artifact_location
         ))
         # Ray needs an absolute local path; resolve it once so the recorded
-        # location and the tuning config name the same destination.
+        # location and the tuning config name the same destination. When the
+        # parameter is unset, RAY_STORAGE supplies the location: resolving it
+        # here and passing it explicitly keeps Ray off its deprecated
+        # RAY_STORAGE branch (design D10).
+        raw_storage_path = self.storage_path
+        if raw_storage_path is None:
+            raw_storage_path = os.environ.get("RAY_STORAGE") or None
         storage_path = (
-            storage.absolutize_local(self.storage_path)
-            if self.storage_path is not None else None
+            storage.absolutize_local(raw_storage_path)
+            if raw_storage_path is not None else None
         )
         resolved_storage_path = tracking.resolve_storage_path(storage_path)
 
@@ -613,6 +623,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
         self._last_test_score: float | None = None
         self._promoted = False
         self._promotion_outcome = None
+        self._promotion_conflict = False
         return self
 
     def _shared_storage_warning(self) -> str | None:
@@ -846,12 +857,26 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
             # The lock is held from the promotion-state check through the
             # update, so a concurrent second call rejects this session
             # instead of publishing twice.
-            with promotion.promotion_lock(self.model_name, self._tracking_uri):
+            # A conflict's replay writes to the model the conflict happened
+            # on, so it holds that model's lock even if model_name changed.
+            conflict = getattr(self, "_promotion_conflict", False)
+            lock_model = (conflict.get("model_name", self.model_name)
+                          if isinstance(conflict, dict) else self.model_name)
+            with promotion.promotion_lock(lock_model, self._tracking_uri):
                 if self._promoted:
                     raise ValueError(
                         "this fitted search was already promoted; each "
                         "fitted session can be promoted at most once"
                     )
+                # Checked under the lock: a call that waited here while
+                # another call hit a conflict must not publish. The conflict
+                # marking is repeated (idempotently) so that writes a failure
+                # left unfinished are completed; nothing else is written.
+                conflict = getattr(self, "_promotion_conflict", False)
+                if conflict:
+                    if isinstance(conflict, dict) and "model_name" in conflict:
+                        promotion.mark_conflict(client, self, **conflict)
+                    raise ValueError(promotion.CONFLICTED_SESSION_MESSAGE)
                 self._check_fit_data_intact()
                 digest = data_digest(X_test, y_test)
                 if digest not in self._test_digests:
