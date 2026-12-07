@@ -198,11 +198,20 @@ def test_fresh_warm_greedy_sequence(tmp_path):
     assert run.data.params["data_version"] == s1.data_version_
 
     s2 = make_search(tmp_path, mode="warm", parents=[s1.parent_run_id_],
-                     n_seeds=2, n_startup_trials=1, n_trials=4).fit(X, y)
+                     n_seeds=2, n_startup_trials=1, n_trials=4,
+                     # trial-start order is proposal order at concurrency 1
+                     max_concurrent_trials=1).fit(X, y)
     assert s2.mode_run_ == "warm"
-    seed_rows = [p for p in s2.cv_results_["seed_source"] if p]
-    assert 1 <= len(seed_rows) <= 2
-    assert seed_rows[0]["parent_session_id"] == s1.parent_run_id_
+    sources = s2.cv_results_["seed_source"]
+    assert all(sources[:2]) and not any(sources[2:])
+    assert all(p["parent_session_id"] == s1.parent_run_id_
+               for p in sources[:2])
+    assert sources[0]["effective_score"] >= sources[1]["effective_score"]
+    parent_configs = {r.trial_id: r.config for r in s1._rows}
+    seed_configs = [parent_configs[p["source_trial"]] for p in sources[:2]]
+    assert s2.cv_results_["params"][:2] == seed_configs
+    assert all(c not in seed_configs for c in s2.cv_results_["params"][2:])
+    assert all(o == "completed" for o in s2.cv_results_["outcome"])
 
     s3 = make_search(tmp_path, mode="greedy", parents=[s2.parent_run_id_],
                      n_seeds=2).fit(X, y)
@@ -885,51 +894,21 @@ def test_rejected_storage_leaves_nothing_recorded(tmp_path):
     assert client.get_experiment_by_name("test_search") is None
 
 
-def test_artifacts_land_under_configured_location(tmp_path):
+def test_configured_storage_locations_are_used_and_recorded(tmp_path):
     X, y = make_data()
     location = tmp_path / "artifacts"
+    results = tmp_path / "ray-results"
     s = make_search(tmp_path, artifact_location=str(location),
+                    storage_path=str(results),
                     model_name="storage_champion").fit(X, y)
-    run_artifacts = location / s.parent_run_id_ / "artifacts"
-    assert (run_artifacts / "trials.jsonl").is_file()
-    s.promote(X, y)
-    assert (run_artifacts / "model").is_dir()
-
-
-def test_trial_results_under_configured_storage_path(tmp_path):
-    X, y = make_data()
-    results = tmp_path / "ray-results"
-    make_search(tmp_path, storage_path=str(results)).fit(X, y)
-    assert list(results.rglob("params.json"))  # per-trial result dirs
-
-
-def test_parent_run_records_configured_storage_locations(tmp_path):
-    X, y = make_data()
-    location = tmp_path / "artifacts"
-    results = tmp_path / "ray-results"
-    s = make_search(tmp_path, artifact_location=str(location),
-                    storage_path=str(results)).fit(X, y)
     p = s._client.get_run(s.parent_run_id_).data.params
     assert p["artifact_location"] == location.as_uri()  # file://<abs dir>
     assert p["storage_path"] == str(results)
-
-
-def test_parent_run_records_default_storage_locations(tmp_path, monkeypatch):
-    monkeypatch.delenv("RAY_STORAGE", raising=False)
-    X, y = make_data()
-    s = make_search(tmp_path).fit(X, y)
-    p = s._client.get_run(s.parent_run_id_).data.params
-    assert p["artifact_location"].startswith("file://")
-    assert p["storage_path"] == tracking.resolve_storage_path(None)
-
-
-def test_default_storage_path_honors_ray_storage(tmp_path, monkeypatch):
-    ray_storage = tmp_path / "ray-storage"
-    monkeypatch.setenv("RAY_STORAGE", str(ray_storage))
-    X, y = make_data()
-    s = make_search(tmp_path).fit(X, y)
-    p = s._client.get_run(s.parent_run_id_).data.params
-    assert p["storage_path"] == str(ray_storage)
+    run_artifacts = location / s.parent_run_id_ / "artifacts"
+    assert (run_artifacts / "trials.jsonl").is_file()
+    assert list(results.rglob("params.json"))  # per-trial result dirs
+    s.promote(X, y)
+    assert (run_artifacts / "model").is_dir()
 
 
 def test_ray_storage_resolved_without_deprecation_warning(tmp_path, monkeypatch):

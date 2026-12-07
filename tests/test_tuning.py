@@ -231,22 +231,6 @@ def test_failed_placeholder_scores_do_not_become_optuna_observations():
     assert completed.values == [-2.0]
 
 
-def test_warm_run_proposes_seeds_then_random_then_tpe(tmp_path):
-    seed_cfgs = [good_config(), good_config(lr=0.08, leaves=12)]
-    seeds = [_candidate(seed_cfgs[0], "t1"), _candidate(seed_cfgs[1], "t2")]
-    _, recorder = _tune(tmp_path, "warm_order", mode_run="warm", seeds=seeds,
-                        n_trials=8, max_concurrent_trials=1)
-    records = recorder.records
-    assert len(records) == 8
-    # Seeds are proposed first, in order (trial-start order == proposal
-    # order at concurrency 1).
-    assert records[0].config == seed_cfgs[0]
-    assert records[1].config == seed_cfgs[1]
-    later_configs = [r.config for r in records[2:]]
-    assert all(c not in (seed_cfgs[0], seed_cfgs[1]) for c in later_configs)
-    assert all(r.outcome(30) == "completed" for r in records)
-
-
 def test_greedy_runs_exactly_the_seeds_unpruned(tmp_path):
     seed_cfgs = [good_config(), good_config(lr=0.08, leaves=12),
                  good_config(lr=0.03)]

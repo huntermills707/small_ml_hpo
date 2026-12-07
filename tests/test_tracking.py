@@ -29,7 +29,8 @@ def client(tracking_uri):
 
 # --- parent run fields and status -----------------------------------------------
 
-def test_parent_run_records_every_field(tmp_path):
+def test_parent_run_records_every_field(tmp_path, monkeypatch):
+    monkeypatch.delenv("RAY_STORAGE", raising=False)
     X, y = make_data()
     s = make_search(tmp_path, mode="fresh", data_label="2012-03",
                     n_trials=4).fit(X, y)
@@ -55,6 +56,11 @@ def test_parent_run_records_every_field(tmp_path):
     assert p["data_version"] == s.data_version_
     assert p["data_label"] == "2012-03"
     assert len(p["space_fingerprint"]) == 64
+    assert p["max_concurrent_trials"] == "2"  # make_search default
+    assert json.loads(p["resources_per_trial"]) == {"cpu": 1, "memory": 0}
+    assert p["ray_address"]
+    assert p["artifact_location"].startswith("file://")
+    assert p["storage_path"] == tracking.resolve_storage_path(None)
 
     t = run.data.tags
     assert json.loads(t["parent_ids"]) == []
@@ -124,15 +130,13 @@ def test_fail_parent_terminates_when_error_tagging_fails(client, monkeypatch):
 
 # --- child runs and the trials table ----------------------------------------------
 
-def test_child_runs_match_trials_table(tmp_path):
+def test_child_runs_and_trials_table_describe_the_session(tmp_path):
     X, y = make_data()
-    s = make_search(tmp_path).fit(X, y)
+    s = make_search(tmp_path, n_trials=2).fit(X, y)
     client = s._client
     children = tracking.child_runs(client, s.parent_run_id_)
-    assert len(children) == s.n_trials_
-    loaded = tracking.load_parent_session(client, s.parent_run_id_)
-    assert len(loaded.rows) == s.n_trials_
-    by_ray_id = {r.ray_trial_id: r for r in loaded.rows}
+    assert len(children) == s.n_trials_ == 2
+    node_ids = set()
     for child in children:
         assert child.data.tags["mlflow.parentRunId"] == s.parent_run_id_
         assert child.data.tags["hpo.outcome"] in (
@@ -141,7 +145,24 @@ def test_child_runs_match_trials_table(tmp_path):
         # single-fit trials: per-fold scores in the metric history
         history = client.get_metric_history(child.info.run_id, "score")
         assert len(history) >= 1
-    # table matches what the fitted search exposes
+        node_id = child.data.tags["hpo.node_id"]
+        assert node_id != "unknown"
+        node_ids.add(node_id)
+        assert child.data.tags["hpo.node_ip"]
+    assert len(node_ids) == 1  # a local session runs on one node
+
+    # the table round-trips through load and matches the fitted search
+    loaded = tracking.load_parent_session(client, s.parent_run_id_)
+    assert loaded.meta.session_id == s.parent_run_id_
+    assert loaded.meta.direction == "maximize"
+    assert loaded.space_fingerprint == client.get_run(
+        s.parent_run_id_).data.params["space_fingerprint"]
+    assert len(loaded.rows) == s.n_trials_
+    for got, want in zip(loaded.rows, s._rows):
+        assert got.config == want.config
+        assert got.outcome == want.outcome
+        assert got.metric == pytest.approx(want.metric)
+        assert got.ray_trial_id == want.ray_trial_id
     for row, outcome in zip(loaded.rows, s.cv_results_["outcome"]):
         assert row.outcome == outcome
         assert row.data_version == s.data_version_
@@ -165,22 +186,6 @@ def test_stepwise_child_runs_record_per_step_history(tmp_path):
         history = client.get_metric_history(child.info.run_id, "score")
         assert len(history) > 1  # per-step history
         assert int(child.data.tags["hpo.training_length"]) == 12
-
-
-def test_trials_table_round_trips_through_load(tmp_path):
-    X, y = make_data()
-    s = make_search(tmp_path).fit(X, y)
-    loaded = tracking.load_parent_session(s._client, s.parent_run_id_)
-    assert loaded.meta.session_id == s.parent_run_id_
-    assert loaded.meta.direction == "maximize"
-    assert loaded.space_fingerprint == s._client.get_run(
-        s.parent_run_id_).data.params["space_fingerprint"]
-    assert len(loaded.rows) == s.n_trials_
-    for got, want in zip(loaded.rows, s._rows):
-        assert got.config == want.config
-        assert got.outcome == want.outcome
-        assert got.metric == pytest.approx(want.metric)
-        assert got.ray_trial_id == want.ray_trial_id
 
 
 def test_match_seed_provenance_consumed_once():
@@ -266,29 +271,6 @@ def test_parent_run_records_concurrency_resources_and_address(tmp_path):
     import ray
 
     assert p["ray_address"] == ray.get_runtime_context().gcs_address
-
-
-def test_parent_run_records_default_reservation(tmp_path):
-    X, y = make_data()
-    s = make_search(tmp_path).fit(X, y)
-    p = s._client.get_run(s.parent_run_id_).data.params
-    assert p["max_concurrent_trials"] == "2"  # make_search default
-    assert json.loads(p["resources_per_trial"]) == {"cpu": 1, "memory": 0}
-    assert p["ray_address"]
-
-
-def test_child_runs_record_node_placement(tmp_path):
-    X, y = make_data()
-    s = make_search(tmp_path).fit(X, y)
-    children = tracking.child_runs(s._client, s.parent_run_id_)
-    assert children
-    node_ids = set()
-    for child in children:
-        node_id = child.data.tags["hpo.node_id"]
-        assert node_id != "unknown"
-        node_ids.add(node_id)
-        assert child.data.tags["hpo.node_ip"]
-    assert len(node_ids) == 1  # a local session runs on one node
 
 
 class _SetParamsFailsRegressor:
