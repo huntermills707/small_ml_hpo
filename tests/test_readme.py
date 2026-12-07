@@ -1,7 +1,14 @@
-"""The README quickstart runs as written (task 6.3)."""
+"""The README quickstart runs as written (task 6.3).
+
+The other examples are compiled and their configuration checked; the
+storage and resource behavior they show is covered in test_search.py,
+test_tracking.py and test_tuning.py.
+"""
 
 import re
 from pathlib import Path
+
+from hpo_template import HPOSearchCV
 
 README = Path(__file__).resolve().parent.parent / "README.md"
 
@@ -25,53 +32,38 @@ def test_readme_quickstart_runs_as_written(tmp_path, monkeypatch, capsys):
     assert "best score" in out  # summary() printed
 
 
-def test_readme_shared_storage_example_runs(tmp_path, monkeypatch):
-    # The first python block of "Shared storage" is the local example.
-    text = README.read_text()
-    match = re.search(r"## Shared storage.*?```python\n(.*?)```", text, re.S)
-    assert match, "README has no python shared-storage block"
-    code = match.group(1).replace("/mnt/shared/hpo", str(tmp_path / "shared"))
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path}/mlflow.db")
-
-    from tests.test_search import DISTS, make_data, make_estimator
-
-    X, y = make_data()
-    namespace = {
-        "estimator": make_estimator(),
-        "param_distributions": dict(DISTS),
-        "X_train": X,
-        "y_train": y,
-    }
-    exec(compile(code, str(README), "exec"), namespace)
-    search = namespace["search"]
-    run_artifacts = tmp_path / "shared" / "artifacts" / search.parent_run_id_ \
-        / "artifacts"
-    assert (run_artifacts / "trials.jsonl").is_file()
-    assert (tmp_path / "shared" / "ray-results").is_dir()
+def test_readme_python_blocks_compile():
+    blocks = re.findall(r"```python\n(.*?)```", README.read_text(), re.S)
+    assert len(blocks) >= 3
+    for code in blocks:
+        compile(code, str(README), "exec")
 
 
-def test_readme_concurrency_example_runs(tmp_path, monkeypatch):
-    # The first python block of "Concurrency and clusters" is the local
-    # example: max_concurrent_trials=2, resources_per_trial={"cpu": 1}.
-    text = README.read_text()
-    match = re.search(r"## Concurrency and clusters.*?```python\n(.*?)```",
-                      text, re.S)
-    assert match, "README has no python concurrency block"
-    code = match.group(1)
-    assert 'max_concurrent_trials=2' in code
-    assert 'resources_per_trial={"cpu": 1}' in code
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path}/mlflow.db")
+def _configured_search(section: str, monkeypatch) -> HPOSearchCV:
+    """Run a section's first python block with ``fit`` doing nothing, so
+    the constructor call is checked without running a search."""
+    match = re.search(rf"## {section}.*?```python\n(.*?)```",
+                      README.read_text(), re.S)
+    assert match, f"README has no python block under {section!r}"
+    fitted = []
+    monkeypatch.setattr(HPOSearchCV, "fit",
+                        lambda self, X, y=None, groups=None:
+                        fitted.append(self))
+    namespace = dict.fromkeys(
+        ("estimator", "param_distributions", "X_train", "y_train"))
+    exec(compile(match.group(1), str(README), "exec"), namespace)
+    assert fitted == [namespace["search"]]
+    return namespace["search"]
 
-    from tests.test_search import DISTS, make_data, make_estimator
 
-    X, y = make_data()
-    namespace = {
-        "estimator": make_estimator(),
-        "param_distributions": dict(DISTS),
-        "X_train": X,
-        "y_train": y,
-    }
-    exec(compile(code, str(README), "exec"), namespace)
-    search = namespace["search"]
-    assert search.n_trials_ == 4
-    assert search.get_params()["resources_per_trial"] == {"cpu": 1}
+def test_readme_shared_storage_example_configuration(monkeypatch):
+    search = _configured_search("Shared storage", monkeypatch)
+    assert search.artifact_location == "/mnt/shared/hpo/artifacts"
+    assert search.storage_path == "/mnt/shared/hpo/ray-results"
+
+
+def test_readme_concurrency_example_configuration(monkeypatch):
+    search = _configured_search("Concurrency and clusters", monkeypatch)
+    assert search.max_concurrent_trials == 2
+    assert search.resources_per_trial == {"cpu": 1}
+    assert search.n_trials == 4
