@@ -11,6 +11,8 @@ import subprocess
 import sys
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import pandas as pd
 import pytest
@@ -147,39 +149,42 @@ def test_demo_config_space_defaults_are_valid(data_home):
     assert set(data.X_fit.columns).isdisjoint({demo_config.time_col})
 
 
-def test_walkthrough_records_four_sessions_in_order(data_home, tmp_path):
-    tracking_uri = f"sqlite:///{tmp_path}/mlflow.db"
-    searches = run_demo.run_walkthrough(
-        tracking_uri, data_home,
-        fresh_trials=4, warm_trials=4, n_seeds=2, step_budget=20,
+def test_walkthrough_chains_four_sessions_in_order(monkeypatch):
+    """Orchestration only; the subprocess walkthrough runs real sessions."""
+    # autospec: a keyword run_plan_session does not accept fails the call
+    fake = mock.create_autospec(
+        run_demo.run_plan_session,
+        side_effect=lambda number, uri, **kw: SimpleNamespace(
+            parent_run_id_=f"run-{number}"),
     )
-    assert [s.mode for s in searches] == ["fresh", "warm", "greedy", "warm"]
-    assert [s.mode_run_ for s in searches] == ["fresh", "warm", "greedy", "warm"]
-    # chained parents
-    assert list(searches[1].parents) == [searches[0].parent_run_id_]
-    assert list(searches[3].parents) == [searches[1].parent_run_id_,
-                                         searches[2].parent_run_id_]
-    # each session was promoted; the first is a first promotion
-    from hpo_template import promotion
+    monkeypatch.setattr(run_demo, "run_plan_session", fake)
+    options = dict(
+        namespace="ns", n_seeds=2, step_budget=20,
+        max_concurrent_trials=3, cpus_per_trial=2,
+    )
 
-    assert searches[0]._promotion_outcome.decision == promotion.DECISION_FIRST
-    for s in searches[1:]:
-        assert s._promotion_outcome.decision in (
-            promotion.DECISION_CHALLENGER,
-            promotion.DECISION_RETAINED,
-            promotion.DECISION_NO_BASELINE,
-        )
-    # four parent runs recorded, in order
-    from hpo_template import tracking
+    searches = run_demo.run_walkthrough(
+        "sqlite:///unused.db", "data-home",
+        fresh_trials=5, warm_trials=6, **options,
+    )
 
-    client = tracking.make_client(tracking_uri)
-    exp = client.get_experiment_by_name(demo_config.experiment_name)
-    runs = client.search_runs([exp.experiment_id])
-    parents = [r for r in runs
-               if r.data.tags.get(tracking.PARENT_ROLE_TAG)
-               == tracking.PARENT_ROLE_VALUE]
-    assert len(parents) == 4
-    assert all(r.info.status == "FINISHED" for r in parents)
+    assert [s.parent_run_id_ for s in searches] == [
+        "run-1", "run-2", "run-3", "run-4"]
+    common = dict(options, data_home="data-home", fresh_trials=5,
+                  warm_trials=6)
+    uri = "sqlite:///unused.db"
+    assert fake.call_args_list == [
+        mock.call(1, uri, **common),
+        mock.call(2, uri, parents=["run-1"], **common),
+        mock.call(3, uri, parents=["run-2"], **common),
+        mock.call(4, uri, parents=["run-2", "run-3"], **common),
+    ]
+
+    # one overall trial budget overrides both per-mode budgets
+    fake.reset_mock()
+    run_demo.run_walkthrough(uri, n_trials=7)
+    assert [(c.kwargs["fresh_trials"], c.kwargs["warm_trials"])
+            for c in fake.call_args_list] == [(7, 7)] * 4
 
 
 # --- external targets, flags, namespaces, single sessions -----------------------
@@ -199,9 +204,8 @@ def _parent_runs(client, experiment_name):
             == tracking.PARENT_ROLE_VALUE]
 
 
-def test_main_uses_tracking_uri_from_environment(data_home, tmp_path,
-                                                 monkeypatch):
-    """MLFLOW_TRACKING_URI targets the store; existing runs are kept."""
+def test_main_uses_tracking_uri_from_environment(tmp_path, monkeypatch):
+    """MLFLOW_TRACKING_URI targets the store; existing data is kept."""
     from hpo_template import tracking
 
     uri = f"sqlite:///{tmp_path}/external.db"
@@ -209,35 +213,56 @@ def test_main_uses_tracking_uri_from_environment(data_home, tmp_path,
     client = tracking.make_client(uri)
     pre_exp = client.create_experiment("preexisting")
     pre_run = client.create_run(pre_exp)
+    # an external store must leave the local run directory alone too
+    runs_dir = tmp_path / "demo_runs"
+    runs_dir.mkdir()
+    (runs_dir / "keep").touch()
+    monkeypatch.setattr(run_demo, "RUNS_DIR", runs_dir)
+    fake = mock.create_autospec(run_demo.run_walkthrough, return_value=[])
+    monkeypatch.setattr(run_demo, "run_walkthrough", fake)
 
     run_demo.main(["--n-trials", "2", "--step-budget", "20",
                    "--max-concurrent-trials", "2", "--cpus-per-trial", "2",
                    "--namespace", "envtest"])
 
-    # the pre-existing run is intact
-    assert client.get_run(pre_run.info.run_id).info.experiment_id == pre_exp
-    # the walkthrough ran against the same store, in its namespace
-    parents = _parent_runs(client, "bike_sharing_envtest")
-    assert len(parents) == 4
-    # trial flags recorded on the parent runs
-    params = parents[0].data.params
-    assert params["max_concurrent_trials"] == "2"
-    assert params["resources_per_trial"] == '{"cpu":2,"memory":0}'
-    # namespaced model registered
-    versions = client.search_model_versions(
-        "name='bike_sharing_champion_envtest'")
-    assert len(versions) == 4
-
-
-def test_session_without_flags_keeps_defaults(data_home, tmp_path):
-    uri = f"sqlite:///{tmp_path}/mlflow.db"
-    search = run_demo.run_plan_session(
-        1, uri, namespace="plain", data_home=data_home, fresh_trials=2,
-        step_budget=20,
+    fake.assert_called_once_with(
+        uri, namespace="envtest", n_trials=2, step_budget=20,
+        max_concurrent_trials=2, cpus_per_trial=2,
     )
-    params = search._client.get_run(search.parent_run_id_).data.params
-    assert params["max_concurrent_trials"] == "4"
-    assert params["resources_per_trial"] == '{"cpu":1,"memory":0}'
+    assert client.get_run(pre_run.info.run_id).info.experiment_id == pre_exp
+    assert (runs_dir / "keep").exists()
+
+
+def test_session_without_flags_keeps_defaults(data_home, monkeypatch):
+    fake = mock.create_autospec(run_demo.run_session)
+    monkeypatch.setattr(run_demo, "run_session", fake)
+    run_demo.run_plan_session(1, "sqlite:///unused.db", namespace="plain",
+                              data_home=data_home, fresh_trials=2,
+                              step_budget=20)
+    kwargs = fake.call_args.kwargs
+    assert "max_concurrent_trials" not in kwargs
+    assert "cpus_per_trial" not in kwargs
+
+    search, _ = demo_config.make_search(6, "sqlite:///unused.db",
+                                        data_home=data_home)
+    assert search.max_concurrent_trials == 4
+    assert search.resources_per_trial is None  # recorded as 1 CPU
+
+
+def test_trial_flags_reach_the_search(data_home, monkeypatch):
+    fake = mock.create_autospec(run_demo.run_session)
+    monkeypatch.setattr(run_demo, "run_session", fake)
+    run_demo.run_plan_session(1, "sqlite:///unused.db", data_home=data_home,
+                              max_concurrent_trials=2, cpus_per_trial=2)
+    kwargs = fake.call_args.kwargs
+    assert kwargs["max_concurrent_trials"] == 2
+    assert kwargs["cpus_per_trial"] == 2
+
+    search, _ = demo_config.make_search(
+        6, "sqlite:///unused.db", data_home=data_home,
+        max_concurrent_trials=2, cpus_per_trial=2)
+    assert search.max_concurrent_trials == 2
+    assert search.resources_per_trial == {"cpu": 2}
 
 
 def test_two_namespaces_on_one_store_are_isolated(data_home, tmp_path):
@@ -290,7 +315,7 @@ def test_walkthrough_as_separate_invocations(data_home, tmp_path):
              "--n-trials", "2", "--step-budget", "20"], uri)
         assert result.returncode == 0, result.stderr[-2000:]
 
-    from hpo_template import tracking
+    from hpo_template import promotion, tracking
 
     client = tracking.make_client(uri)
     parents = _parent_runs(client, "bike_sharing_steps")
@@ -312,41 +337,61 @@ def test_walkthrough_as_separate_invocations(data_home, tmp_path):
     assert parent_ids("3") == [by_session["2"].info.run_id]
     assert parent_ids("4") == [by_session["2"].info.run_id,
                                by_session["3"].info.run_id]
-    # one promotion decision each
-    for r in parents:
-        assert "promotion_decision" in r.data.params
+    # each session finished and was promoted; the first is a first promotion
+    assert all(r.info.status == "FINISHED" for r in parents)
+    decisions = {n: r.data.params["promotion_decision"]
+                 for n, r in by_session.items()}
+    assert decisions.pop("1") == promotion.DECISION_FIRST
+    assert set(decisions.values()) <= {
+        promotion.DECISION_CHALLENGER,
+        promotion.DECISION_RETAINED,
+        promotion.DECISION_NO_BASELINE,
+    }
     versions = client.search_model_versions(
         "name='bike_sharing_champion_steps'")
     assert len(versions) == 4
 
 
-def test_missing_parent_session_fails_before_fitting(data_home, tmp_path):
-    uri = f"sqlite:///{tmp_path}/mlflow.db"
-    result = _run_demo_subprocess(
-        ["--session", "2", "--namespace", "gap"], uri)
-    assert result.returncode != 0
-    assert "session 1" in result.stderr
-    assert "missing" in result.stderr
-    # nothing was fitted
+def _no_fitting(monkeypatch):
+    fake = mock.create_autospec(run_demo.run_plan_session)
+    monkeypatch.setattr(run_demo, "run_plan_session", fake)
+    return fake
+
+
+def test_missing_parent_session_fails_before_fitting(tmp_path, monkeypatch):
     from hpo_template import tracking
 
+    uri = f"sqlite:///{tmp_path}/mlflow.db"
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", uri)
+    fit = _no_fitting(monkeypatch)
+    with pytest.raises(ValueError, match="session 1 .* is missing"):
+        run_demo.main(["--session", "2", "--namespace", "gap"])
+    fit.assert_not_called()
     client = tracking.make_client(uri)
     exp = client.get_experiment_by_name("bike_sharing_gap")
     assert exp is None or client.search_runs([exp.experiment_id]) == []
 
 
-def test_duplicated_parent_session_fails_before_fitting(data_home, tmp_path):
+def test_duplicated_parent_session_fails_before_fitting(tmp_path,
+                                                        monkeypatch):
+    from hpo_template import tracking
+
     uri = f"sqlite:///{tmp_path}/mlflow.db"
+    client = tracking.make_client(uri)
+    experiment, _ = demo_config.namespaced_names("dup")
+    experiment_id = client.create_experiment(experiment)
     for _ in range(2):
-        result = _run_demo_subprocess(
-            ["--session", "1", "--namespace", "dup",
-             "--n-trials", "2", "--step-budget", "20"], uri)
-        assert result.returncode == 0, result.stderr[-2000:]
-    result = _run_demo_subprocess(
-        ["--session", "2", "--namespace", "dup"], uri)
-    assert result.returncode != 0
-    assert "session 1" in result.stderr
-    assert "duplicated" in result.stderr
+        run_id = client.create_run(experiment_id, tags={
+            tracking.PARENT_ROLE_TAG: tracking.PARENT_ROLE_VALUE,
+            run_demo.NAMESPACE_TAG: "dup",
+            run_demo.SESSION_TAG: "1",
+        }).info.run_id
+        client.set_terminated(run_id, "FINISHED")
+    fit = _no_fitting(monkeypatch)
+    with pytest.raises(ValueError, match="session 1 .* is duplicated"):
+        run_demo.run_single_session(2, uri, "dup")
+    fit.assert_not_called()
+    assert len(client.search_runs([experiment_id])) == 2
 
 
 @pytest.mark.parametrize("uri, shown", [
