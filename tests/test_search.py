@@ -57,7 +57,7 @@ def make_search(tmp_path, **kw):
         param_distributions=dict(DISTS),
         cv=3,
         scoring="neg_root_mean_squared_error",
-        n_trials=4,
+        n_trials=1,
         max_iter=15,
         grace_period=5,
         reduction_factor=2,
@@ -186,7 +186,7 @@ def test_default_outside_bounds_rejected_fresh(tmp_path):
 
 def test_fresh_warm_greedy_sequence(tmp_path):
     X, y = make_data()
-    s1 = make_search(tmp_path, mode="fresh").fit(X, y)
+    s1 = make_search(tmp_path, mode="fresh", n_trials=4).fit(X, y)
     assert s1.mode_run_ == "fresh"
     assert s1.fallback_reason_ is None
     assert s1.n_trials_ == 4
@@ -248,7 +248,7 @@ def test_warm_fallback_estimator_change(tmp_path):
 
 def test_warm_fallback_no_usable_seeds_warns_and_records_drops(tmp_path):
     X, y = make_data()
-    s1 = make_search(tmp_path).fit(X, y)
+    s1 = make_search(tmp_path, n_trials=4).fit(X, y)
     # A learning_rate range that excludes every completed parent config.
     lrs = sorted({r.config["model__learning_rate"] for r in s1._rows
                   if r.outcome == "completed"})
@@ -270,7 +270,7 @@ def test_warm_fallback_no_usable_seeds_warns_and_records_drops(tmp_path):
 
 def test_greedy_retrains_out_of_space_configs_verbatim(tmp_path):
     X, y = make_data()
-    s1 = make_search(tmp_path).fit(X, y)
+    s1 = make_search(tmp_path, n_trials=4).fit(X, y)
     parent_configs = {json.dumps(r.config, sort_keys=True) for r in s1._rows
                       if r.outcome == "completed"}
     # Current space narrows learning_rate and drops reg_alpha; greedy
@@ -382,7 +382,7 @@ def test_refit_config_replaces_searched_random_state(tmp_path):
 
 def test_cv_results_as_dataframe(tmp_path):
     X, y = make_data()
-    s = make_search(tmp_path).fit(X, y)
+    s = make_search(tmp_path, n_trials=4).fit(X, y)
     df = pd.DataFrame(s.cv_results_)
     assert len(df) == s.n_trials_
     for col in ("params", "mean_test_score", "std_test_score",
@@ -432,7 +432,7 @@ def test_stepwise_session_refit_uses_best_step(tmp_path):
     n = len(X)
     split = np.full(n, -1)
     split[int(n * 0.75):] = 0
-    s = make_search(tmp_path, enable_pruning=True, max_iter=15, grace_period=5,
+    s = make_search(tmp_path, enable_pruning=True, n_trials=4, max_iter=15, grace_period=5,
                     cv=PredefinedSplit(split)).fit(X, y)
     assert s._best_training_length is not None
     assert s.best_estimator_.named_steps["model"].booster_.num_trees() == \

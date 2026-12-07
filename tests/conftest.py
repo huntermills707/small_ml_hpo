@@ -16,10 +16,6 @@ os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
 import numpy as np
 import pandas as pd
 import pytest
-from lightgbm import LGBMRegressor
-from optuna.distributions import FloatDistribution, IntDistribution
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -70,32 +66,6 @@ def make_tiny_xy(seed: int = 42, n_months: int = 8):
     X = df[["x1", "x2"]]
     y = df["y"]
     return X, y
-
-
-@pytest.fixture(scope="session")
-def tiny_estimator() -> Pipeline:
-    return Pipeline([
-        ("scale", StandardScaler()),
-        ("model", LGBMRegressor(n_estimators=30, verbosity=-1)),
-    ])
-
-
-@pytest.fixture(scope="session")
-def tiny_distributions() -> dict:
-    return {
-        "model__learning_rate": FloatDistribution(low=0.01, high=0.3, log=True),
-        "model__num_leaves": IntDistribution(low=2, high=64),
-        "model__reg_alpha": FloatDistribution(low=1e-8, high=10.0, log=True),
-    }
-
-
-@pytest.fixture(scope="session")
-def tiny_defaults() -> dict:
-    return {
-        "model__learning_rate": 0.05,
-        "model__num_leaves": 16,
-        "model__reg_alpha": 1e-3,
-    }
 
 
 def good_config(lr: float = 0.05, leaves: int = 8, alpha: float = 1e-3) -> dict:

@@ -31,7 +31,8 @@ def client(tracking_uri):
 
 def test_parent_run_records_every_field(tmp_path):
     X, y = make_data()
-    s = make_search(tmp_path, mode="fresh", data_label="2012-03").fit(X, y)
+    s = make_search(tmp_path, mode="fresh", data_label="2012-03",
+                    n_trials=4).fit(X, y)
     run = s._client.get_run(s.parent_run_id_)
     p = run.data.params
     assert p["requested_mode"] == "fresh"
@@ -153,7 +154,7 @@ def test_stepwise_child_runs_record_per_step_history(tmp_path):
     split[int(n * 0.75):] = 0
     from sklearn.model_selection import PredefinedSplit
 
-    s = make_search(tmp_path, enable_pruning=True, max_iter=12, grace_period=6,
+    s = make_search(tmp_path, enable_pruning=True, n_trials=4, max_iter=12, grace_period=6,
                     cv=PredefinedSplit(split)).fit(X, y)
     client = s._client
     children = tracking.child_runs(client, s.parent_run_id_)

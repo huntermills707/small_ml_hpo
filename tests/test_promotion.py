@@ -29,6 +29,8 @@ MODEL = "test_champion"
 
 def search_kw(tmp_path, **kw):
     kw.setdefault("model_name", MODEL)
+    # one trial: these tests are about the registry, not the search
+    kw.setdefault("n_trials", 1)
     return kw
 
 
@@ -113,7 +115,8 @@ def test_challenger_promoted_then_config_read_back(tmp_path):
     ).fit(X, y)
     weak.promote(X, y)
 
-    strong = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    strong = make_search(tmp_path,
+                         **search_kw(tmp_path, n_trials=4)).fit(X, y)
     outcome = strong.promote(X, y)
     assert outcome.decision == promotion.DECISION_CHALLENGER
     assert outcome.champion_version == 2
@@ -161,7 +164,6 @@ def test_different_estimator_not_runnable_unless_allowed(tmp_path):
         tmp_path, **search_kw(tmp_path),
         estimator=rf,
         param_distributions={"model__max_depth": IntDistribution(2, 8)},
-        n_trials=2,
     )
     with pytest.raises(ValueError, match="estimator changed"):
         s2.fit(X, y)
@@ -172,7 +174,6 @@ def test_different_estimator_not_runnable_unless_allowed(tmp_path):
         tmp_path, **search_kw(tmp_path), allow_no_baseline=True,
         estimator=rf,
         param_distributions={"model__max_depth": IntDistribution(2, 8)},
-        n_trials=2,
     ).fit(X, y)
     outcome = s3.promote(X, y)
     assert outcome.decision == promotion.DECISION_NO_BASELINE
@@ -238,7 +239,7 @@ def test_failed_promote_keeps_parent_finished_and_usable(tmp_path):
         tmp_path, **search_kw(tmp_path),
         estimator=rf,
         param_distributions={"model__max_depth": IntDistribution(2, 8)},
-        n_trials=2, allow_no_baseline=False,
+        allow_no_baseline=False,
     )
     # Bypass the fit-time check by fitting without a model name, then
     # promoting as if it had one.
@@ -460,7 +461,8 @@ def test_baseline_champion_version_recorded_across_promotions(tmp_path):
     ).fit(X, y)
     assert weak.promote(X, y).decision == promotion.DECISION_FIRST
     # v2: challenger promoted
-    strong = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    strong = make_search(tmp_path,
+                         **search_kw(tmp_path, n_trials=4)).fit(X, y)
     assert strong.promote(X, y).decision == promotion.DECISION_CHALLENGER
     # v3: champion retained
     s3 = make_search(tmp_path, **search_kw(tmp_path),

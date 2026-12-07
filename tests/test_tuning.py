@@ -30,7 +30,27 @@ DISTS = {
 }
 
 
-def _estimator():
+class _CheapRegressor(BaseEstimator, RegressorMixin):
+    """Predicts the training mean; accepts the LightGBM names in DISTS."""
+
+    def __init__(self, learning_rate=0.1, num_leaves=31, reg_alpha=0.0):
+        self.learning_rate = learning_rate
+        self.num_leaves = num_leaves
+        self.reg_alpha = reg_alpha
+
+    def fit(self, X, y):
+        self.mean_ = float(np.mean(y))
+        return self
+
+    def predict(self, X):
+        return np.full(len(X), self.mean_)
+
+
+def _cheap_estimator():
+    return Pipeline([("model", _CheapRegressor())])
+
+
+def _stepwise_estimator():
     return StepwisePipeline([
         ("scale", StandardScaler()),
         ("model", LGBMRegressor(n_estimators=30, n_jobs=1,
@@ -79,7 +99,9 @@ def _tune(tmp_path, name, *, mode_run="fresh", seeds=(), n_trials=4,
     run_config.callbacks = list(run_config.callbacks or []) + callbacks
     return run_tuning(
         mode_run=mode_run,
-        estimator=_estimator(),
+        # only stepwise trials need a model that trains in steps
+        estimator=(_stepwise_estimator() if enable_pruning
+                   else _cheap_estimator()),
         param_distributions=DISTS,
         X=X, y=y, folds=folds, scorer=scorer,
         n_trials=n_trials,
