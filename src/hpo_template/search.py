@@ -857,7 +857,12 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
             # The lock is held from the promotion-state check through the
             # update, so a concurrent second call rejects this session
             # instead of publishing twice.
-            with promotion.promotion_lock(self.model_name, self._tracking_uri):
+            # A conflict's replay writes to the model the conflict happened
+            # on, so it holds that model's lock even if model_name changed.
+            conflict = getattr(self, "_promotion_conflict", False)
+            lock_model = (conflict.get("model_name", self.model_name)
+                          if isinstance(conflict, dict) else self.model_name)
+            with promotion.promotion_lock(lock_model, self._tracking_uri):
                 if self._promoted:
                     raise ValueError(
                         "this fitted search was already promoted; each "
@@ -869,7 +874,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
                 # left unfinished are completed; nothing else is written.
                 conflict = getattr(self, "_promotion_conflict", False)
                 if conflict:
-                    if isinstance(conflict, dict):
+                    if isinstance(conflict, dict) and "model_name" in conflict:
                         promotion.mark_conflict(client, self, **conflict)
                     raise ValueError(promotion.CONFLICTED_SESSION_MESSAGE)
                 self._check_fit_data_intact()

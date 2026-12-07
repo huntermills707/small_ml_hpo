@@ -36,6 +36,9 @@ DECISION_CONFLICT = "not promoted: concurrent promotion"
 
 CONFLICT_TAG = "hpo.promotion_conflict"
 PROMOTION_STATUS_TAG = "hpo.promotion_status"
+# The champion version a promotion observed when it registered its version
+# ("none" when there was none), written atomically with the registration.
+OBSERVED_TAG = "hpo.observed_champion_version"
 
 LEGACY_IDENTITY = "legacy-lightgbm"
 
@@ -57,25 +60,39 @@ class ConcurrentPromotionError(RuntimeError):
     """
 
 
-def mark_conflict(client: Any, search: Any, version: Any, baseline: str,
-                  current: str) -> None:
+def _fmt_version(v: int | None) -> str:
+    return "none" if v is None else str(v)
+
+
+def _parse_conflict(text: str | None) -> dict[str, str]:
+    """``baseline=X,current=Y`` as a dict (empty for a missing tag)."""
+    return dict(p.split("=", 1) for p in (text or "").split(",") if "=" in p)
+
+
+def mark_conflict(client: Any, search: Any, model_name: str, version: Any,
+                  baseline: str, current: str) -> None:
     """Record a lost concurrent promotion on the version and the run.
 
-    The session is blocked before any remote write. The writes are
-    idempotent, so a later ``promote`` call repeats exactly these writes and
-    completes any that failed, without starting a new promotion. The status
-    tag goes first: it is what marks the version as not promoted.
+    The session is blocked before any remote write, keyed to the model the
+    version belongs to (not ``search.model_name``, which may change later).
+    The writes are idempotent, so a later ``promote`` call repeats exactly
+    these writes and completes any that failed, without starting a new
+    promotion. The conflict details go on the version first, so a copy of
+    the session taken before the conflict can complete the marking with the
+    detected versions; the status tag follows and marks the version as not
+    promoted.
     """
     search._promotion_conflict = {
-        "version": str(version), "baseline": baseline, "current": current,
+        "model_name": model_name, "version": str(version),
+        "baseline": baseline, "current": current,
     }
-    model_name = search.model_name
+    detail = f"baseline={baseline},current={current}"
+    client.set_model_version_tag(model_name, version, CONFLICT_TAG, detail)
     client.set_model_version_tag(model_name, version, PROMOTION_STATUS_TAG,
                                  "conflict")
     client.set_model_version_tag(model_name, version, "decision",
                                  DECISION_CONFLICT)
-    client.set_tag(search.parent_run_id_, CONFLICT_TAG,
-                   f"baseline={baseline},current={current}")
+    client.set_tag(search.parent_run_id_, CONFLICT_TAG, detail)
 
 
 def promotion_lock(model_name: str, tracking_uri: str) -> FileLock:
@@ -371,18 +388,23 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
         if v.tags.get("session_id") == search.parent_run_id_
     ]
     conflicted = [
-        v for v in pending if v.tags.get(PROMOTION_STATUS_TAG) == "conflict"
+        v for v in pending
+        if v.tags.get(PROMOTION_STATUS_TAG) == "conflict"
+        or CONFLICT_TAG in v.tags
     ]
     if conflicted:
         # A copy of the session from before its conflict (for example a
         # restored pickle) must not resume the conflicted version: the alias
-        # would move to a version marked as not promoted.
+        # would move to a version marked as not promoted. It completes the
+        # marking with the versions the conflict detected (the version's
+        # own record, written first; then the run's).
         lost = max(conflicted, key=lambda v: int(v.version))
-        recorded = client.get_run(search.parent_run_id_).data.tags.get(
-            CONFLICT_TAG, "")
-        parts = dict(p.split("=", 1) for p in recorded.split(",") if "=" in p)
-        mark_conflict(client, search, lost.version,
-                      parts.get("baseline", "unknown"),
+        parts = _parse_conflict(lost.tags.get(CONFLICT_TAG)) or \
+            _parse_conflict(client.get_run(
+                search.parent_run_id_).data.tags.get(CONFLICT_TAG))
+        mark_conflict(client, search, model_name, lost.version,
+                      parts.get("baseline",
+                                lost.tags.get(OBSERVED_TAG, "unknown")),
                       parts.get("current", "unknown"))
         raise ValueError(CONFLICTED_SESSION_MESSAGE)
 
@@ -414,6 +436,18 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
             "already champion: an earlier promote call moved the alias "
             "before failing, so the promotion completed and is not repeated"
         )
+    if pending:
+        # The champion changed since this session registered its version:
+        # either a conflict whose marking never committed (only the lost
+        # in-memory session knew) or another session promoting after a
+        # failed attempt. Resuming would compare against, and replace, a
+        # champion the registered version was not checked against.
+        latest = max(pending, key=lambda v: int(v.version))
+        recorded = latest.tags.get(OBSERVED_TAG)
+        if recorded is not None and recorded != _fmt_version(observed_version):
+            mark_conflict(client, search, model_name, latest.version,
+                          recorded, _fmt_version(observed_version))
+            raise ValueError(CONFLICTED_SESSION_MESSAGE)
     # The champion this promotion compared against, recorded on the new
     # version: none for a first promotion or a promotion without baseline.
     baseline_version: int | None = None
@@ -511,6 +545,7 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
             tags={
                 "session_id": search.parent_run_id_,
                 "config": winner_config_json,
+                OBSERVED_TAG: _fmt_version(observed_version),
             },
         )
         version = registered.version
@@ -554,11 +589,9 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
         else:
             raise
     if current_version != observed_version:
-        def fmt(v: int | None) -> str:
-            return "none" if v is None else str(v)
-
-        mark_conflict(client, search, version, fmt(observed_version),
-                      fmt(current_version))
+        fmt = _fmt_version
+        mark_conflict(client, search, model_name, version,
+                      fmt(observed_version), fmt(current_version))
         raise ConcurrentPromotionError(
             f"concurrent promotion: the champion of '{model_name}' changed "
             f"from version {fmt(observed_version)} to version "

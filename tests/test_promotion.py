@@ -668,6 +668,112 @@ def test_restored_pre_conflict_session_cannot_resume_conflicted_version(
         promotion.PROMOTION_STATUS_TAG] == "conflict"
 
 
+def _race_to_runnable_champion(search, monkeypatch):
+    """Mid-promotion, another session champions v3: a runnable copy of v1
+    (same config tags), so a resumed comparison reaches the same winner."""
+    def move_alias(client):
+        v1 = client.get_model_version(MODEL, 1)
+        racer = client.create_model_version(MODEL, source=v1.source,
+                                            tags=dict(v1.tags))
+        client.set_registered_model_alias(MODEL, "champion", racer.version)
+
+    race_alias_move(search, monkeypatch, move_alias)
+
+
+def test_restored_session_rejected_when_conflict_marking_never_committed(
+    tmp_path, monkeypatch
+):
+    """The first conflict write fails, so only the lost in-memory session
+    knew of the conflict: a pre-conflict copy must still not move the alias
+    from the concurrent champion to this session's version."""
+    from mlflow.exceptions import MlflowException
+
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+    s2 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    _race_to_runnable_champion(s2, monkeypatch)
+    raced = s2._client.set_model_version_tag
+
+    def fail_conflict_writes(*args, **kwargs):
+        if args[2] in (promotion.CONFLICT_TAG,
+                       promotion.PROMOTION_STATUS_TAG):
+            raise MlflowException("tag write failed")
+        return raced(*args, **kwargs)
+
+    monkeypatch.setattr(s2._client, "set_model_version_tag",
+                        fail_conflict_writes)
+    with pytest.raises(MlflowException, match="tag write failed"):
+        s2.promote(X, y)
+    monkeypatch.undo()
+    client = s2._client
+    assert promotion.CONFLICT_TAG not in client.get_model_version(
+        MODEL, 2).tags
+
+    s2._promotion_conflict = False  # a copy taken before the conflict
+    with pytest.raises(ValueError, match="re-fit"):
+        s2.promote(X, y)
+    assert client.get_model_version_by_alias(MODEL, "champion").version == 3
+    tags = client.get_model_version(MODEL, 2).tags
+    assert tags[promotion.PROMOTION_STATUS_TAG] == "conflict"
+    assert tags[promotion.CONFLICT_TAG] == "baseline=1,current=3"
+
+
+def test_restored_session_recovers_detected_conflict_versions(
+    tmp_path, monkeypatch
+):
+    """The run-tag write fails; a pre-conflict copy completes it with the
+    versions the conflict detected, not placeholders."""
+    from mlflow.exceptions import MlflowException
+
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+    s2 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    _race_to_runnable_champion(s2, monkeypatch)
+    real_set_tag = s2._client.set_tag
+
+    def fail_run_conflict_tag(run_id, key, *args, **kwargs):
+        if key == promotion.CONFLICT_TAG:
+            raise MlflowException("run tag write failed")
+        return real_set_tag(run_id, key, *args, **kwargs)
+
+    monkeypatch.setattr(s2._client, "set_tag", fail_run_conflict_tag)
+    with pytest.raises(MlflowException, match="run tag write failed"):
+        s2.promote(X, y)
+    monkeypatch.undo()
+    client = s2._client
+    assert promotion.CONFLICT_TAG not in client.get_run(
+        s2.parent_run_id_).data.tags
+
+    s2._promotion_conflict = False  # a copy taken before the conflict
+    with pytest.raises(ValueError, match="re-fit"):
+        s2.promote(X, y)
+    run = client.get_run(s2.parent_run_id_)
+    assert run.data.tags[promotion.CONFLICT_TAG] == "baseline=1,current=3"
+
+
+def test_conflict_replay_stays_on_the_conflicted_model(tmp_path, monkeypatch):
+    """Changing model_name after a conflict must not mark another model's
+    version; the replay targets the model the conflict happened on."""
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+    s2 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    _race_to_runnable_champion(s2, monkeypatch)
+    with pytest.raises(promotion.ConcurrentPromotionError):
+        s2.promote(X, y)
+    monkeypatch.undo()
+
+    s2.model_name = "another_model"
+    with pytest.raises(ValueError, match="re-fit"):
+        s2.promote(X, y)
+    client = s2._client
+    assert client.search_model_versions("name='another_model'") == []
+    assert client.get_model_version(MODEL, 2).tags[
+        promotion.PROMOTION_STATUS_TAG] == "conflict"
+
+
 def test_retry_after_committed_alias_does_not_rewrite_metadata(
     tmp_path, monkeypatch
 ):
