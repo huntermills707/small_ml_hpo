@@ -3,7 +3,9 @@
 Each session runs on its own RayCluster (created for the job and shut down
 after it), so sessions share state only through the tracking server and the
 object store. The head runs no trials (``num-cpus: 0``) and is the only Ray
-pod holding object-store credentials; two 2-CPU workers run the trials.
+pod started with object-store credentials; two 2-CPU workers run the trials.
+Ray Tune still forwards the head's ``AWS_*`` credentials to each trial
+actor's runtime env, so trial processes on the workers receive them.
 
 Usage:
     python deploy/kind/submit.py --name hpo-run-s1 --session 1 \

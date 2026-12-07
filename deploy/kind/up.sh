@@ -15,7 +15,7 @@ MLFLOW_IMAGE=hpo-mlflow-server:local
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PROFILE="$ROOT/deploy/profiles/kind.cluster.env"
 
-for tool in docker kind kubectl helm; do
+for tool in docker kind kubectl helm python3 sha256sum base64; do
   command -v "$tool" >/dev/null \
     || { echo "missing required tool: $tool" >&2; exit 1; }
 done

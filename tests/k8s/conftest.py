@@ -3,7 +3,9 @@
 Every test in this directory is marked ``k8s`` and skipped — not failed —
 when the environment is unreachable (no ``kind-hpo`` kubectl context, or
 the MLflow loopback port from ``deploy/profiles/kind.host.env`` does not
-answer). Each test gets a unique walkthrough namespace, and the suite
+answer). With ``K8S_REQUIRE_ENVIRONMENT=1`` (set by the CI workflow) an
+unreachable environment fails the tests instead, so a broken environment
+cannot pass as an all-skipped run. Each test gets a unique walkthrough namespace, and the suite
 deletes the namespace's experiments and registered models afterwards.
 """
 
@@ -89,6 +91,9 @@ def keep_on_failure(request) -> bool:
 def _require_environment(monkeypatch):
     reason = _environment_reason()
     if reason is not None:
+        if os.environ.get("K8S_REQUIRE_ENVIRONMENT") == "1":
+            pytest.fail(f"k8s environment required but unavailable: "
+                        f"{reason}")
         pytest.skip(reason)
     for key, value in load_host_profile().items():
         monkeypatch.setenv(key, value)

@@ -6,7 +6,29 @@ import tempfile
 import time
 from pathlib import Path
 
-from tests.k8s.conftest import kubectl_json, load_host_profile
+import pytest
+
+from tests.k8s.conftest import keep_on_failure, kubectl_json, load_host_profile
+
+SPREAD_JOB = Path(__file__).resolve().parent / "spread_job.py"
+
+
+@pytest.fixture()
+def spread_configmap(walkthrough_namespace, submit_module, request):
+    """spread_job.py as a ConfigMap mounted into the head pod."""
+    name = f"spread-job-{walkthrough_namespace}"
+    manifest = submit_module.kubectl(
+        "-n", "hpo", "create", "configmap", name,
+        f"--from-file=spread_job.py={SPREAD_JOB}",
+        "--dry-run=client", "-o", "yaml",
+    )
+    submit_module.kubectl("apply", "-f", "-", input_text=manifest)
+    yield name
+    if keep_on_failure(request):
+        print(f"\nkeeping ConfigMap {name}")
+        return
+    submit_module.kubectl("-n", "hpo", "delete", "configmap", name,
+                          "--ignore-not-found", "--wait=false")
 
 
 def _pod_image_ids(cluster_name: str) -> dict[str, set[str]]:
@@ -40,23 +62,24 @@ def _result_keys() -> set[str]:
 
 
 def test_session_runs_distributed(walkthrough_namespace, submit_module,
-                                  mlflow_client, tracked_rayjobs):
+                                  mlflow_client, tracked_rayjobs,
+                                  spread_configmap):
     ns = walkthrough_namespace
     name = f"hpo-{ns}-s1"
     tracked_rayjobs.append(name)
     # RAY_STORAGE is shared across sessions: only keys that appear after
     # this snapshot count as this session's trial results.
     keys_before = _result_keys()
-    submit_module.kubectl(
-        "apply", "-f", "-",
-        input_text=submit_module.render_rayjob(
-            name,
-            submit_module.build_entrypoint(
-                1, ns, n_trials=4, max_concurrent_trials=2,
-                cpus_per_trial=2, step_budget=20,
-            ),
-        ),
-    )
+    # Trials start only once both workers joined (spread_job.py); with
+    # 2-CPU trials, 2-CPU workers and a 0-CPU head, the two concurrent
+    # trials then cannot share a node, so the two-node assertion below
+    # does not depend on scheduling luck.
+    entrypoint = submit_module.build_entrypoint(
+        1, ns, n_trials=4, max_concurrent_trials=2,
+        cpus_per_trial=2, step_budget=20,
+    ).replace("python /app/demo/run_demo.py",
+              "python /app/tests/k8s/spread_job.py --workers 2", 1)
+    submit_module.apply(name, entrypoint, head_configmap=spread_configmap)
 
     # While the job runs, capture the image digests of head and workers.
     cluster_name = None

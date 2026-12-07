@@ -521,8 +521,13 @@ internet access. Each session runs as a **RayJob with its own RayCluster**
 (`deploy/kind/submit.py`), so sessions share state only through the
 tracking server and the object store — exactly like independent scheduled
 runs. Only the Ray **head** (the driver, which syncs trial directories) and
-the **MLflow server** hold object-store credentials; workers get none,
-because workers write nothing to external storage.
+the **MLflow server** are started with object-store credentials; worker pods
+are not. This is not credential isolation: Ray Tune copies the driver's
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and session-token variables
+into the runtime environment of every trial actor (Ray 2.60.1,
+`ray/tune/execution/class_cache.py`), so trial processes on workers receive
+the head's credentials. Give the driver a key scoped to the buckets the
+sessions use.
 
 Run the walkthrough against its services from the host — tracking and
 trial results go to the cluster's MLflow server and object store, but the
@@ -547,7 +552,8 @@ done
 
 The `k8s`-marked tests (`uv run pytest -m k8s`) run the walkthrough this
 way and force two jobs to promote the same model at once; they are skipped
-when the environment is not up. `.github/workflows/k8s.yml` runs them on a
+when the environment is not up (with `K8S_REQUIRE_ENVIRONMENT=1` they fail
+instead). `.github/workflows/k8s.yml` runs them, in that strict mode, on a
 manually triggered GitHub Actions job.
 
 ### Swapping platforms
@@ -560,7 +566,10 @@ Nothing above is specific to kind:
   runs `ray job submit`, so load the profile where the cluster starts —
   the whole profile on the head (it runs the driver), the profile without
   the two `AWS_*` credential variables on workers, as in the RayJob — then
-  submit the same entrypoint the RayJob uses:
+  submit the same entrypoint the RayJob uses. Leaving the keys off the
+  workers does not keep them off: Ray Tune forwards the head's `AWS_*`
+  credentials to every trial actor, wherever it runs (see above), so scope
+  the key to the sessions' buckets:
 
   ```bash
   # on the head node

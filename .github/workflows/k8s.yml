@@ -58,6 +58,10 @@ jobs:
         run: deploy/kind/up.sh
 
       - name: Run the k8s suite
+        # Fail instead of skipping when the environment is unreachable, so
+        # an all-skipped run cannot pass.
+        env:
+          K8S_REQUIRE_ENVIRONMENT: "1"
         run: uv run pytest -m k8s -v
 
       - name: Disk usage

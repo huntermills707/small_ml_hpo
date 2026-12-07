@@ -594,6 +594,110 @@ def test_promote_after_conflict_fails_without_registry_change(
         MODEL, "champion").version == alias_before
 
 
+def test_failed_conflict_write_is_completed_by_the_next_promote(
+    tmp_path, monkeypatch
+):
+    """A conflict whose marking writes fail stays blocked, and the next
+    promote call completes only the conflict marking."""
+    from mlflow.exceptions import MlflowException
+
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+    s2 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+
+    def move_alias(client):
+        source = client.get_model_version(MODEL, 1).source
+        racer = client.create_model_version(MODEL, source=source)
+        client.set_registered_model_alias(MODEL, "champion", racer.version)
+
+    race_alias_move(s2, monkeypatch, move_alias)
+    raced = s2._client.set_model_version_tag
+
+    def fail_status(*args, **kwargs):
+        if args[2] == promotion.PROMOTION_STATUS_TAG:
+            raise MlflowException("tag write failed")
+        return raced(*args, **kwargs)
+
+    monkeypatch.setattr(s2._client, "set_model_version_tag", fail_status)
+    with pytest.raises(MlflowException, match="tag write failed"):
+        s2.promote(X, y)
+    client = s2._client
+    assert promotion.PROMOTION_STATUS_TAG not in client.get_model_version(
+        MODEL, 2).tags
+
+    monkeypatch.setattr(s2._client, "set_model_version_tag", raced)
+    with pytest.raises(ValueError, match="re-fit"):
+        s2.promote(X, y)
+    tags = client.get_model_version(MODEL, 2).tags
+    assert tags[promotion.PROMOTION_STATUS_TAG] == "conflict"
+    assert tags["decision"] == promotion.DECISION_CONFLICT
+    run = client.get_run(s2.parent_run_id_)
+    assert run.data.tags[promotion.CONFLICT_TAG] == "baseline=1,current=3"
+    assert client.get_model_version_by_alias(MODEL, "champion").version == 3
+    assert len(client.search_model_versions(f"name='{MODEL}'")) == 3
+
+
+def test_restored_pre_conflict_session_cannot_resume_conflicted_version(
+    tmp_path, monkeypatch
+):
+    """A copy of the session taken before its conflict must not move the
+    alias to the version the conflict marked."""
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+    s2 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+
+    def move_alias(client):
+        source = client.get_model_version(MODEL, 1).source
+        racer = client.create_model_version(MODEL, source=source)
+        client.set_registered_model_alias(MODEL, "champion", racer.version)
+
+    race_alias_move(s2, monkeypatch, move_alias)
+    with pytest.raises(promotion.ConcurrentPromotionError):
+        s2.promote(X, y)
+    monkeypatch.undo()
+
+    # the state a pickle taken before the conflict would restore
+    s2._promotion_conflict = False
+    with pytest.raises(ValueError, match="re-fit"):
+        s2.promote(X, y)
+    client = s2._client
+    assert client.get_model_version_by_alias(MODEL, "champion").version == 3
+    assert client.get_model_version(MODEL, 2).tags[
+        promotion.PROMOTION_STATUS_TAG] == "conflict"
+
+
+def test_retry_after_committed_alias_does_not_rewrite_metadata(
+    tmp_path, monkeypatch
+):
+    """The alias move committed but the call failed (e.g. a proxy timeout):
+    a retry must not rewrite the committed version's metadata."""
+    from mlflow.exceptions import MlflowException
+
+    X, y = make_data()
+    search = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    real = search._client.set_registered_model_alias
+
+    def commit_then_fail(*args, **kwargs):
+        real(*args, **kwargs)
+        raise MlflowException("504 gateway timeout")
+
+    monkeypatch.setattr(search._client, "set_registered_model_alias",
+                        commit_then_fail)
+    with pytest.raises(MlflowException, match="504"):
+        search.promote(X, y)
+    monkeypatch.undo()
+    client = search._client
+    before = client.get_model_version(MODEL, 1).tags
+
+    with pytest.raises(ValueError, match="already champion"):
+        search.promote(X, y)
+    assert client.get_model_version(MODEL, 1).tags == before
+    assert before["baseline_champion_version"] == "none"
+    assert before["decision"] == promotion.DECISION_FIRST
+
+
 def test_string_version_numbers_from_rest_store_are_not_a_conflict(
     tmp_path, monkeypatch
 ):

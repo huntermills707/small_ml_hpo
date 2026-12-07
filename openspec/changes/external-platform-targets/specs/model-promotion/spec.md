@@ -56,8 +56,15 @@ A version registered by a promotion that then failed with a concurrent-champion 
 - **THEN** version 5 exists without the champion alias, its recorded decision states it was not promoted because of a concurrent promotion, and it carries no "challenger promoted" or "champion retained" decision
 
 ### Requirement: A conflicted session is not promoted again
-A fitted session whose promotion failed with a concurrent-champion conflict SHALL NOT be promotable again: a later `promote` call on it SHALL fail without changing the registry, with an error stating that the session lost a concurrent promotion and must be re-fitted.
+A fitted session whose promotion failed with a concurrent-champion conflict SHALL NOT be promotable again: a later `promote` call on it SHALL fail without moving the champion or registering a version, with an error stating that the session lost a concurrent promotion and must be re-fitted. If a failure left the conflict marking incomplete, the later call SHALL complete that marking and change nothing else. A copy of the session taken before the conflict (for example a restored pickle) SHALL be rejected the same way, from the conflict status recorded on its registered version.
+
+### Requirement: A promotion that already moved the champion is not repeated
+If an earlier `promote` call moved the champion to the session's version and then failed, a later `promote` call SHALL fail without changing that version's recorded metadata.
 
 #### Scenario: Promote after a conflict
 - **WHEN** `promote` is called again on a fitted search whose previous promotion failed with the concurrent-promotion error
 - **THEN** the call fails with an error saying to re-fit the search, and the registry is unchanged
+
+#### Scenario: Conflict marking interrupted by a failure
+- **WHEN** the write marking the version as conflicted fails, and `promote` is called again
+- **THEN** the call completes the conflict marking on the version and the run, the champion is unchanged, and the call fails with an error saying to re-fit the search

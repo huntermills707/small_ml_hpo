@@ -852,13 +852,6 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
                 "this fitted search was already promoted; each fitted "
                 "session can be promoted at most once"
             )
-        if getattr(self, "_promotion_conflict", False):
-            raise ValueError(
-                "this session's promotion conflicted with a concurrent "
-                "promotion and its registered version is marked as "
-                "conflicted; the session cannot be promoted again — re-fit "
-                "the search and promote the new session instead"
-            )
         client = self._client
         try:
             # The lock is held from the promotion-state check through the
@@ -870,16 +863,15 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
                         "this fitted search was already promoted; each "
                         "fitted session can be promoted at most once"
                     )
-                # Re-checked under the lock: a call that waited here while
-                # another call hit a conflict must not publish.
-                if getattr(self, "_promotion_conflict", False):
-                    raise ValueError(
-                        "this session's promotion conflicted with a "
-                        "concurrent promotion and its registered version is "
-                        "marked as conflicted; the session cannot be "
-                        "promoted again — re-fit the search and promote the "
-                        "new session instead"
-                    )
+                # Checked under the lock: a call that waited here while
+                # another call hit a conflict must not publish. The conflict
+                # marking is repeated (idempotently) so that writes a failure
+                # left unfinished are completed; nothing else is written.
+                conflict = getattr(self, "_promotion_conflict", False)
+                if conflict:
+                    if isinstance(conflict, dict):
+                        promotion.mark_conflict(client, self, **conflict)
+                    raise ValueError(promotion.CONFLICTED_SESSION_MESSAGE)
                 self._check_fit_data_intact()
                 digest = data_digest(X_test, y_test)
                 if digest not in self._test_digests:

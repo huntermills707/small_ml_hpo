@@ -51,6 +51,8 @@ def display_uri(uri: str) -> str:
     if parts.password is None:
         return uri
     host = parts.hostname or ""
+    if ":" in host:  # IPv6 literal: keep the brackets of the authority
+        host = f"[{host}]"
     if parts.port is not None:
         host = f"{host}:{parts.port}"
     return urlunsplit(parts._replace(netloc=f"{parts.username}:***@{host}"))

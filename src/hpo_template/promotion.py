@@ -39,6 +39,12 @@ PROMOTION_STATUS_TAG = "hpo.promotion_status"
 
 LEGACY_IDENTITY = "legacy-lightgbm"
 
+CONFLICTED_SESSION_MESSAGE = (
+    "this session's promotion conflicted with a concurrent promotion and "
+    "its registered version is marked as conflicted; the session cannot be "
+    "promoted again — re-fit the search and promote the new session instead"
+)
+
 
 class ConcurrentPromotionError(RuntimeError):
     """The champion changed while this session was promoting (design D8).
@@ -49,6 +55,27 @@ class ConcurrentPromotionError(RuntimeError):
     champion is unchanged, the version this promotion registered is marked
     as conflicted, and the session must be re-fitted.
     """
+
+
+def mark_conflict(client: Any, search: Any, version: Any, baseline: str,
+                  current: str) -> None:
+    """Record a lost concurrent promotion on the version and the run.
+
+    The session is blocked before any remote write. The writes are
+    idempotent, so a later ``promote`` call repeats exactly these writes and
+    completes any that failed, without starting a new promotion. The status
+    tag goes first: it is what marks the version as not promoted.
+    """
+    search._promotion_conflict = {
+        "version": str(version), "baseline": baseline, "current": current,
+    }
+    model_name = search.model_name
+    client.set_model_version_tag(model_name, version, PROMOTION_STATUS_TAG,
+                                 "conflict")
+    client.set_model_version_tag(model_name, version, "decision",
+                                 DECISION_CONFLICT)
+    client.set_tag(search.parent_run_id_, CONFLICT_TAG,
+                   f"baseline={baseline},current={current}")
 
 
 def promotion_lock(model_name: str, tracking_uri: str) -> FileLock:
@@ -335,6 +362,30 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
     margin = snapshot["promotion_margin"]
     scorer = search.scorer_
 
+    # Versions this session registered in an earlier, failed attempt.
+    from mlflow.exceptions import MlflowException
+
+    candidates = client.search_model_versions(f"name='{model_name}'")
+    pending = [
+        v for v in candidates
+        if v.tags.get("session_id") == search.parent_run_id_
+    ]
+    conflicted = [
+        v for v in pending if v.tags.get(PROMOTION_STATUS_TAG) == "conflict"
+    ]
+    if conflicted:
+        # A copy of the session from before its conflict (for example a
+        # restored pickle) must not resume the conflicted version: the alias
+        # would move to a version marked as not promoted.
+        lost = max(conflicted, key=lambda v: int(v.version))
+        recorded = client.get_run(search.parent_run_id_).data.tags.get(
+            CONFLICT_TAG, "")
+        parts = dict(p.split("=", 1) for p in recorded.split(",") if "=" in p)
+        mark_conflict(client, search, lost.version,
+                      parts.get("baseline", "unknown"),
+                      parts.get("current", "unknown"))
+        raise ValueError(CONFLICTED_SESSION_MESSAGE)
+
     challenger_test = float(scorer(search.best_estimator_, X_test, y_test))
     if challenger_test != challenger_test:
         raise ValueError(
@@ -351,6 +402,18 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
     observed_version: int | None = (
         int(champion.version) if champion is not None else None
     )
+
+    if observed_version is not None and any(
+        int(v.version) == observed_version for v in pending
+    ):
+        # An earlier attempt moved the alias and then failed (for example a
+        # timeout after the server committed). The promotion is complete;
+        # repeating it would rewrite the committed version's metadata.
+        raise ValueError(
+            f"this session's version {observed_version} of '{model_name}' is "
+            "already champion: an earlier promote call moved the alias "
+            "before failing, so the promotion completed and is not repeated"
+        )
     # The champion this promotion compared against, recorded on the new
     # version: none for a first promotion or a promotion without baseline.
     baseline_version: int | None = None
@@ -412,13 +475,6 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
     # such a failure resumes the version this session already registered
     # instead of creating another one (and conflicting on the run's
     # champion_version param).
-    from mlflow.exceptions import MlflowException
-
-    candidates = client.search_model_versions(f"name='{model_name}'")
-    pending = [
-        v for v in candidates
-        if v.tags.get("session_id") == search.parent_run_id_
-    ]
     winner_config_json = json.dumps(winner_config, sort_keys=True, default=str)
     if pending:
         resumed = max(pending, key=lambda v: int(v.version))
@@ -501,16 +557,8 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
         def fmt(v: int | None) -> str:
             return "none" if v is None else str(v)
 
-        # Block the session before any remote write, so a failed metadata
-        # write cannot leave a retry free to promote this version.
-        search._promotion_conflict = True
-        client.set_model_version_tag(model_name, version, "decision",
-                                     DECISION_CONFLICT)
-        client.set_model_version_tag(model_name, version,
-                                     PROMOTION_STATUS_TAG, "conflict")
-        client.set_tag(search.parent_run_id_, CONFLICT_TAG,
-                       f"baseline={fmt(observed_version)},"
-                       f"current={fmt(current_version)}")
+        mark_conflict(client, search, version, fmt(observed_version),
+                      fmt(current_version))
         raise ConcurrentPromotionError(
             f"concurrent promotion: the champion of '{model_name}' changed "
             f"from version {fmt(observed_version)} to version "

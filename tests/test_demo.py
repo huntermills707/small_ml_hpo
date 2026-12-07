@@ -353,6 +353,8 @@ def test_duplicated_parent_session_fails_before_fitting(data_home, tmp_path):
     ("https://user:s3cret@mlflow.example:8443/path?x=1",
      "https://user:***@mlflow.example:8443/path?x=1"),
     ("postgresql://mlflow:pw@db/mlflow", "postgresql://mlflow:***@db/mlflow"),
+    ("https://user:pw@[::1]:5000/x", "https://user:***@[::1]:5000/x"),
+    ("http://u:pw@[fe80::1]/", "http://u:***@[fe80::1]/"),
     ("http://127.0.0.1:5000", "http://127.0.0.1:5000"),
     ("sqlite:////tmp/mlflow.db", "sqlite:////tmp/mlflow.db"),
 ])
