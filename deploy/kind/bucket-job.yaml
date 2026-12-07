@@ -1,0 +1,47 @@
+# One-shot bucket creation, using the project image's boto3 and nothing but
+# the S3 API, so it works for any S3-API server. up.sh deletes and
+# re-creates this Job on every run. "Already owned" is fine (repeated
+# bring-up).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bucket-init
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: bucket-init
+        image: hpo-template:local
+        imagePullPolicy: IfNotPresent
+        command:
+        - python
+        - -c
+        - |
+          import boto3
+          from botocore.exceptions import ClientError
+
+          s3 = boto3.client("s3")
+          for bucket in ("mlflow", "ray-results"):
+              try:
+                  s3.create_bucket(Bucket=bucket)
+                  print(f"created bucket {bucket}")
+              except ClientError as exc:
+                  code = exc.response["Error"]["Code"]
+                  if code in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists"):
+                      print(f"bucket {bucket} already exists")
+                  else:
+                      raise
+        envFrom:
+        - configMapRef:
+            name: hpo-profile
+        - secretRef:
+            name: hpo-aws
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: "1"
+            memory: 512Mi

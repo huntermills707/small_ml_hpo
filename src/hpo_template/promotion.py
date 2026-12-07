@@ -32,8 +32,23 @@ DECISION_FIRST = "first promotion"
 DECISION_CHALLENGER = "challenger promoted"
 DECISION_RETAINED = "champion retained"
 DECISION_NO_BASELINE = "promoted without baseline"
+DECISION_CONFLICT = "not promoted: concurrent promotion"
+
+CONFLICT_TAG = "hpo.promotion_conflict"
+PROMOTION_STATUS_TAG = "hpo.promotion_status"
 
 LEGACY_IDENTITY = "legacy-lightgbm"
+
+
+class ConcurrentPromotionError(RuntimeError):
+    """The champion changed while this session was promoting (design D8).
+
+    Promotions of one registered model from drivers that share no local
+    temporary directory are serialized by whatever schedules the sessions,
+    not by the library; this error means that contract was broken. The
+    champion is unchanged, the version this promotion registered is marked
+    as conflicted, and the session must be re-fitted.
+    """
 
 
 def promotion_lock(model_name: str, tracking_uri: str) -> FileLock:
@@ -329,6 +344,16 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
     champion_test: float | None = None
 
     champion = get_champion(client, model_name)
+    # The champion observed at the start of this promotion; the re-check
+    # below fails if the alias no longer matches it (design D8). int():
+    # the REST store returns version numbers as strings, the SQL store
+    # as integers.
+    observed_version: int | None = (
+        int(champion.version) if champion is not None else None
+    )
+    # The champion this promotion compared against, recorded on the new
+    # version: none for a first promotion or a promotion without baseline.
+    baseline_version: int | None = None
     if champion is None:
         decision = DECISION_FIRST
         winner_config = dict(search._refit_config)
@@ -351,6 +376,7 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
             winner_estimator = search.best_estimator_
             training_length = search._best_training_length
         else:
+            baseline_version = observed_version
             # The champion refit starts from the filled config; the session's
             # common refit seed is applied after config resolution, exactly
             # as for the challenger, so both use identical realized seeds.
@@ -450,6 +476,51 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
     client.set_model_version_tag(model_name, version, "champion_test_score",
                                  str(champion_test))
     client.set_model_version_tag(model_name, version, "decision", decision)
+    client.set_model_version_tag(
+        model_name, version, "baseline_champion_version",
+        "none" if baseline_version is None else str(baseline_version),
+    )
+
+    # Re-read the champion after registering and tagging, before recording
+    # the decision on the run or moving the alias (design D8). A raw alias
+    # lookup, not get_champion: a version registered by another tool (no
+    # config tags) must read as a version number, not raise. A mismatch —
+    # including a champion appearing where there was none — means another
+    # session promoted concurrently: leave the alias alone, record no
+    # decision, mark this version and the run, and fail.
+    try:
+        alias = client.get_model_version_by_alias(model_name, CHAMPION_ALIAS)
+        current_version: int | None = int(alias.version)
+    except MlflowException as exc:
+        code = str(getattr(exc, "error_code", ""))
+        if code in ("RESOURCE_DOES_NOT_EXIST", "INVALID_PARAMETER_VALUE"):
+            current_version = None
+        else:
+            raise
+    if current_version != observed_version:
+        def fmt(v: int | None) -> str:
+            return "none" if v is None else str(v)
+
+        # Block the session before any remote write, so a failed metadata
+        # write cannot leave a retry free to promote this version.
+        search._promotion_conflict = True
+        client.set_model_version_tag(model_name, version, "decision",
+                                     DECISION_CONFLICT)
+        client.set_model_version_tag(model_name, version,
+                                     PROMOTION_STATUS_TAG, "conflict")
+        client.set_tag(search.parent_run_id_, CONFLICT_TAG,
+                       f"baseline={fmt(observed_version)},"
+                       f"current={fmt(current_version)}")
+        raise ConcurrentPromotionError(
+            f"concurrent promotion: the champion of '{model_name}' changed "
+            f"from version {fmt(observed_version)} to version "
+            f"{fmt(current_version)} while this session was promoting; the "
+            "champion is unchanged and this session registered a version "
+            "marked as conflicted. Promotions of one model must be "
+            "serialized by whatever schedules the sessions (see the "
+            "promotion concurrency contract in the README); re-fit "
+            "the search and promote the new session"
+        )
 
     # Run params are immutable in MLflow: a retry whose values match skips
     # the write, and one whose values changed is a stale attempt (the

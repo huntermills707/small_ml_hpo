@@ -1,8 +1,12 @@
 """Storage backend registry and URI checks (designs D2/D3).
 
-Only local storage is built in and tested: plain paths and ``file:`` URIs,
-including shared mounts such as NFS. A remote backend is one
-``register_backend`` call that declares its URI scheme, the client package
+Local storage (plain paths and ``file:`` URIs, including shared mounts such
+as NFS) and S3-API object storage (``s3://``) are built in and tested. The
+S3-API endpoint and credentials come from the standard AWS environment and
+credential chain (e.g. ``AWS_ENDPOINT_URL``, ``AWS_*``), never from the URI;
+trial storage resolves through Ray's pyarrow, while an ``s3://`` artifact
+location needs boto3 (the ``s3`` extra). Any other scheme is one
+``register_backend`` call away: it declares the scheme, the client package
 the scheme needs, and which of the two storage parameters it may be used
 for. Registration only makes ``fit`` accept and check the scheme; MLflow
 and Ray still do the actual I/O through their own backends.
@@ -27,6 +31,12 @@ class StorageBackend:
     package: str | None = None       # named in the error, e.g. "boto3"
     artifact_location: bool = True   # MLflow can resolve this scheme
     storage_path: bool = True        # Ray (pyarrow.fs) can resolve this scheme
+    # Artifact-location-only client (falls back to client_module/package):
+    # a scheme can need a client for MLflow artifacts while its trial
+    # storage resolves through pyarrow alone (e.g. s3 needs boto3 for
+    # artifacts, nothing beyond Ray's pyarrow for trial results).
+    artifact_client_module: str | None = None
+    artifact_package: str | None = None
 
 
 _REGISTRY: dict[str, StorageBackend] = {}
@@ -35,6 +45,14 @@ _REGISTRY: dict[str, StorageBackend] = {}
 def register_backend(backend: StorageBackend) -> None:
     """Register a storage backend; re-registering a scheme replaces it."""
     _REGISTRY[backend.scheme.lower()] = backend
+
+
+# S3-API storage is built in: Ray reaches s3:// through pyarrow (a Ray
+# dependency), so trial storage needs no client; MLflow artifacts need
+# boto3 (the 's3' extra). A user registration for "s3" replaces this.
+register_backend(StorageBackend(
+    "s3", artifact_client_module="boto3", artifact_package="boto3",
+))
 
 
 def _parse(uri: str):
@@ -150,15 +168,25 @@ def _check_uri(uri: str, *, parameter: str, label: str | None = None) -> None:
             f"register it with StorageBackend('{scheme}', {parameter}=True) "
             "to use it here"
         )
-    if backend.client_module is not None:
+    if parameter == "artifact_location":
+        client_module = backend.artifact_client_module or backend.client_module
+        package = backend.artifact_package or backend.package
+    else:
+        client_module = backend.client_module
+        package = backend.package
+    if client_module is not None:
         try:
-            importlib.import_module(backend.client_module)
+            importlib.import_module(client_module)
         except ImportError:
-            package = backend.package or backend.client_module
+            package = package or client_module
+            hint = (
+                " (the 's3' extra provides it: pip install"
+                " 'hpo-template[s3]')" if package == "boto3" else ""
+            )
             raise ValueError(
                 f"URI scheme '{scheme}' for {name} needs the '{package}' "
-                "package, which is not installed; install it to use this "
-                "storage backend"
+                f"package, which is not installed{hint}; install it to use "
+                "this storage backend"
             ) from None
 
 

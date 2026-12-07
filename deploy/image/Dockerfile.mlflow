@@ -1,0 +1,12 @@
+# The MLflow tracking server: Postgres metadata, artifacts served from the
+# S3-API object store (--serve-artifacts). mlflow is pinned to the version
+# in uv.lock so server and clients never drift. Build from the repository
+# root:
+#   docker build -f deploy/image/Dockerfile.mlflow -t hpo-mlflow-server .
+FROM python:3.13-slim
+
+RUN pip install --no-cache-dir "mlflow==3.18.0" psycopg2-binary boto3
+
+EXPOSE 5000
+
+CMD ["mlflow", "server", "--host", "0.0.0.0", "--port", "5000"]

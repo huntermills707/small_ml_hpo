@@ -153,7 +153,8 @@ When `storage_path` is unset, `fit` reads `RAY_STORAGE` itself. It already does 
   - each Ray node gets `object-store-memory` (e.g. 512 MB) and a `/dev/shm` `emptyDir{medium: Memory, sizeLimit}` slightly larger;
   - pods set `OMP_NUM_THREADS` to their CPU limit, so the driver's unrestricted refits stay inside the head pod's limit (trials set their own);
   - the concurrency test uses tiny budgets through the D11 flags (e.g. 2 trials, a step budget of 20).
-- [Barrier timing] → the barrier makes overlap structural, since each promotion's read → re-check window spans its refits. If a run ever doesn't overlap (both succeed), the test fails loudly rather than passing vacuously, and its timeout gives a clear message.
+- [A 4-vCPU / 16 GB hosted CI runner, of which the control plane and services request ~1.5 CPU] → Ray pods request far less than their limits (head 100m / 512Mi, workers 250m / 1Gi), so the two concurrent race RayJobs fit; each worker sets `num-cpus: 2` explicitly so Ray's logical CPUs do not follow the small request.
+- [Barrier timing] → a readiness barrier alone only makes overlap likely. The race job also wraps its client's two champion-alias reads in a test-only handshake: both jobs finish their initial read before either continues, and the designated loser re-checks only after the alias moved. The order is therefore deterministic, and the handshake's timeouts give a clear message if a job never gets there.
 - [KubeRay ↔ Ray 2.60 compatibility, including Ray 2.61's auth defaults] → pin chart and app version, and have `up.sh` print both versions.
 - [MLflow server drifting from the client] → pin to `uv.lock`'s version, and `up.sh` compares them.
 - [SeaweedFS S3 compatibility gaps] → only basic object put/get/list and bucket creation are used. The overlay can be swapped for RustFS or Garage if a gap appears.

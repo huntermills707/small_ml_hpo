@@ -233,4 +233,9 @@ mlartifacts/
 demo/data/
 demo_runs/
 
+# Deploy profiles: only the throwaway kind profiles are committed
+deploy/profiles/*.env
+!deploy/profiles/kind.cluster.env
+!deploy/profiles/kind.host.env
+
 .idea/

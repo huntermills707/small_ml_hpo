@@ -29,6 +29,11 @@ experiment_name = "bike_sharing_demo"
 model_name = "bike_sharing_champion"
 promotion_margin = 0.0
 
+
+def namespaced_names(namespace: str) -> tuple[str, str]:
+    """The experiment and registered model names for one walkthrough run."""
+    return f"bike_sharing_{namespace}", f"bike_sharing_champion_{namespace}"
+
 max_iter = 200  # ASHA's step budget; never changes estimator parameters
 grace_period = 10
 reduction_factor = 3
@@ -114,8 +119,17 @@ def make_search(
     data_home: Path | None = None,
     sliding_window_months: int | None = None,
     step_budget: int = max_iter,
+    experiment: str | None = None,
+    model: str | None = None,
+    max_concurrent_trials: int | None = None,
+    cpus_per_trial: int | None = None,
 ) -> tuple[HPOSearchCV, SessionData]:
     data = load_session_data(k, data_home, sliding_window_months)
+    concurrency: dict = {}
+    if max_concurrent_trials is not None:
+        concurrency["max_concurrent_trials"] = max_concurrent_trials
+    if cpus_per_trial is not None:
+        concurrency["resources_per_trial"] = {"cpu": cpus_per_trial}
     search = HPOSearchCV(
         make_estimator(),
         dict(param_distributions),
@@ -133,10 +147,11 @@ def make_search(
         gamma=gamma,
         param_defaults=dict(param_defaults),
         tracking_uri=tracking_uri,
-        experiment_name=experiment_name,
-        model_name=model_name,
+        experiment_name=experiment or experiment_name,
+        model_name=model or model_name,
         promotion_margin=promotion_margin,
         data_label=f"snapshot-{k}",
         random_state=seed,
+        **concurrency,
     )
     return search, data

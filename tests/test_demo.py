@@ -5,8 +5,12 @@ Tests that need the real dataset use the demo's local cache when present
 clean checkout with no network they are skipped rather than failing.
 """
 
+import os
 import shutil
+import subprocess
+import sys
 import urllib.request
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -176,3 +180,181 @@ def test_walkthrough_records_four_sessions_in_order(data_home, tmp_path):
                == tracking.PARENT_ROLE_VALUE]
     assert len(parents) == 4
     assert all(r.info.status == "FINISHED" for r in parents)
+
+
+# --- external targets, flags, namespaces, single sessions -----------------------
+# (external-platform-targets tasks 4.1-4.4)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _parent_runs(client, experiment_name):
+    from hpo_template import tracking
+
+    exp = client.get_experiment_by_name(experiment_name)
+    assert exp is not None, f"no experiment {experiment_name}"
+    runs = client.search_runs([exp.experiment_id])
+    return [r for r in runs
+            if r.data.tags.get(tracking.PARENT_ROLE_TAG)
+            == tracking.PARENT_ROLE_VALUE]
+
+
+def test_main_uses_tracking_uri_from_environment(data_home, tmp_path,
+                                                 monkeypatch):
+    """MLFLOW_TRACKING_URI targets the store; existing runs are kept."""
+    from hpo_template import tracking
+
+    uri = f"sqlite:///{tmp_path}/external.db"
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", uri)
+    client = tracking.make_client(uri)
+    pre_exp = client.create_experiment("preexisting")
+    pre_run = client.create_run(pre_exp)
+
+    run_demo.main(["--n-trials", "2", "--step-budget", "20",
+                   "--max-concurrent-trials", "2", "--cpus-per-trial", "2",
+                   "--namespace", "envtest"])
+
+    # the pre-existing run is intact
+    assert client.get_run(pre_run.info.run_id).info.experiment_id == pre_exp
+    # the walkthrough ran against the same store, in its namespace
+    parents = _parent_runs(client, "bike_sharing_envtest")
+    assert len(parents) == 4
+    # trial flags recorded on the parent runs
+    params = parents[0].data.params
+    assert params["max_concurrent_trials"] == "2"
+    assert params["resources_per_trial"] == '{"cpu":2,"memory":0}'
+    # namespaced model registered
+    versions = client.search_model_versions(
+        "name='bike_sharing_champion_envtest'")
+    assert len(versions) == 4
+
+
+def test_session_without_flags_keeps_defaults(data_home, tmp_path):
+    uri = f"sqlite:///{tmp_path}/mlflow.db"
+    search = run_demo.run_plan_session(
+        1, uri, namespace="plain", data_home=data_home, fresh_trials=2,
+        step_budget=20,
+    )
+    params = search._client.get_run(search.parent_run_id_).data.params
+    assert params["max_concurrent_trials"] == "4"
+    assert params["resources_per_trial"] == '{"cpu":1,"memory":0}'
+
+
+def test_two_namespaces_on_one_store_are_isolated(data_home, tmp_path):
+    uri = f"sqlite:///{tmp_path}/mlflow.db"
+    from hpo_template import tracking
+
+    a = run_demo.run_plan_session(1, uri, namespace="nsa",
+                                  data_home=data_home, fresh_trials=2,
+                                  step_budget=20)
+    b = run_demo.run_plan_session(1, uri, namespace="nsb",
+                                  data_home=data_home, fresh_trials=2,
+                                  step_budget=20)
+    client = tracking.make_client(uri)
+    assert len(_parent_runs(client, "bike_sharing_nsa")) == 1
+    assert len(_parent_runs(client, "bike_sharing_nsb")) == 1
+    # each namespace has its own champion
+    assert a._client.get_model_version_by_alias(
+        "bike_sharing_champion_nsa", "champion").version == 1
+    assert b._client.get_model_version_by_alias(
+        "bike_sharing_champion_nsb", "champion").version == 1
+    # sessions of one namespace cannot seed from the other: the experiment
+    # that would hold the parents is separate
+    assert a.parent_run_id_ != b.parent_run_id_
+
+
+@pytest.mark.parametrize("namespace", ["a:b", ""])
+def test_invalid_namespace_rejected_before_anything_recorded(tmp_path,
+                                                             monkeypatch,
+                                                             namespace):
+    uri = f"sqlite:///{tmp_path}/mlflow.db"
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", uri)
+    with pytest.raises(SystemExit):
+        run_demo.main(["--namespace", namespace])
+    assert not (tmp_path / "mlflow.db").exists()
+
+
+def _run_demo_subprocess(args, uri):
+    env = dict(os.environ, MLFLOW_TRACKING_URI=uri)
+    return subprocess.run(
+        [sys.executable, "demo/run_demo.py", *args],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=900,
+    )
+
+
+def test_walkthrough_as_separate_invocations(data_home, tmp_path):
+    uri = f"sqlite:///{tmp_path}/mlflow.db"
+    for n in (1, 2, 3, 4):
+        result = _run_demo_subprocess(
+            ["--session", str(n), "--namespace", "steps",
+             "--n-trials", "2", "--step-budget", "20"], uri)
+        assert result.returncode == 0, result.stderr[-2000:]
+
+    from hpo_template import tracking
+
+    client = tracking.make_client(uri)
+    parents = _parent_runs(client, "bike_sharing_steps")
+    assert len(parents) == 4
+    by_session = {r.data.tags[run_demo.SESSION_TAG]: r for r in parents}
+    assert set(by_session) == {"1", "2", "3", "4"}
+    assert all(r.data.tags[run_demo.NAMESPACE_TAG] == "steps"
+               for r in parents)
+    modes = {n: r.data.params["mode"] for n, r in by_session.items()}
+    assert modes == {"1": "fresh", "2": "warm", "3": "greedy", "4": "warm"}
+    # parent links match the walkthrough
+    import json as _json
+
+    def parent_ids(n):
+        return _json.loads(by_session[n].data.tags["parent_ids"])
+
+    assert parent_ids("1") == []
+    assert parent_ids("2") == [by_session["1"].info.run_id]
+    assert parent_ids("3") == [by_session["2"].info.run_id]
+    assert parent_ids("4") == [by_session["2"].info.run_id,
+                               by_session["3"].info.run_id]
+    # one promotion decision each
+    for r in parents:
+        assert "promotion_decision" in r.data.params
+    versions = client.search_model_versions(
+        "name='bike_sharing_champion_steps'")
+    assert len(versions) == 4
+
+
+def test_missing_parent_session_fails_before_fitting(data_home, tmp_path):
+    uri = f"sqlite:///{tmp_path}/mlflow.db"
+    result = _run_demo_subprocess(
+        ["--session", "2", "--namespace", "gap"], uri)
+    assert result.returncode != 0
+    assert "session 1" in result.stderr
+    assert "missing" in result.stderr
+    # nothing was fitted
+    from hpo_template import tracking
+
+    client = tracking.make_client(uri)
+    exp = client.get_experiment_by_name("bike_sharing_gap")
+    assert exp is None or client.search_runs([exp.experiment_id]) == []
+
+
+def test_duplicated_parent_session_fails_before_fitting(data_home, tmp_path):
+    uri = f"sqlite:///{tmp_path}/mlflow.db"
+    for _ in range(2):
+        result = _run_demo_subprocess(
+            ["--session", "1", "--namespace", "dup",
+             "--n-trials", "2", "--step-budget", "20"], uri)
+        assert result.returncode == 0, result.stderr[-2000:]
+    result = _run_demo_subprocess(
+        ["--session", "2", "--namespace", "dup"], uri)
+    assert result.returncode != 0
+    assert "session 1" in result.stderr
+    assert "duplicated" in result.stderr
+
+
+@pytest.mark.parametrize("uri, shown", [
+    ("https://user:s3cret@mlflow.example:8443/path?x=1",
+     "https://user:***@mlflow.example:8443/path?x=1"),
+    ("postgresql://mlflow:pw@db/mlflow", "postgresql://mlflow:***@db/mlflow"),
+    ("http://127.0.0.1:5000", "http://127.0.0.1:5000"),
+    ("sqlite:////tmp/mlflow.db", "sqlite:////tmp/mlflow.db"),
+])
+def test_printed_tracking_uri_masks_password(uri, shown):
+    assert run_demo.display_uri(uri) == shown

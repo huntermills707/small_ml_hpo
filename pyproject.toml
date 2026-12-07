@@ -8,13 +8,21 @@ requires-python = ">=3.13,<3.14"
 # behavior and MLflow 3.x's client API; keep the bounds tight so a library
 # upgrade fails loudly at resolution time instead of mid-session.
 dependencies = [
-    "ray[tune]>=2.60,<2.61",
+    # ray[default] adds the dashboard the cluster operator submits jobs
+    # through; ray[tune] is the tuning engine itself.
+    "ray[tune,default]>=2.60,<2.61",
     "optuna>=5,<6",
     "mlflow>=3.18,<4",
     "lightgbm>=4,<5",
     "pandas>=2,<4",
     "scikit-learn>=1.3,<2",
     "filelock>=4,<5",
+]
+
+[project.optional-dependencies]
+# Only an s3:// artifact location needs a client beyond Ray's pyarrow.
+s3 = [
+    "boto3>=1.34",
 ]
 
 [dependency-groups]
@@ -35,4 +43,5 @@ testpaths = ["tests"]
 tmp_path_retention_policy = "failed"
 markers = [
     "slow: long-running tests (e.g. a simulated multi-node Ray cluster)",
+    "k8s: tests that need the local kind environment (deploy/kind/up.sh); skipped when it is unreachable",
 ]

@@ -932,6 +932,21 @@ def test_default_storage_path_honors_ray_storage(tmp_path, monkeypatch):
     assert p["storage_path"] == str(ray_storage)
 
 
+def test_ray_storage_resolved_without_deprecation_warning(tmp_path, monkeypatch):
+    import warnings
+
+    ray_storage = tmp_path / "ray-storage"
+    monkeypatch.setenv("RAY_STORAGE", str(ray_storage))
+    X, y = make_data()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        s = make_search(tmp_path).fit(X, y)
+    assert not [w for w in caught if "RAY_STORAGE" in str(w.message)]
+    p = s._client.get_run(s.parent_run_id_).data.params
+    assert p["storage_path"] == str(ray_storage)
+    assert list(ray_storage.rglob("params.json"))  # trials landed there
+
+
 def test_warm_search_reads_parent_table_from_custom_location(tmp_path):
     X, y = make_data()
     location = tmp_path / "artifacts"

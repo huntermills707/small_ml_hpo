@@ -427,3 +427,197 @@ def test_retry_resumes_pending_version_before_config_tag_write(
     versions = search._client.search_model_versions(f"name='{MODEL}'")
     assert len(versions) == 1
     assert json.loads(versions[0].tags["config"]) == outcome.config
+
+
+# --- concurrent promotions (external-platform-targets 3.1-3.4) -------------------
+
+def race_alias_move(search, monkeypatch, action):
+    """Run ``action(direct_client)`` at the point between the promotion's
+    comparison and its champion re-check (the version-tag writes)."""
+    real = search._client.set_model_version_tag
+    fired = []
+
+    def wrapper(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if len(args) >= 3 and args[2] == "decision" and not fired:
+            fired.append(True)
+            action(tracking.make_client(search._tracking_uri))
+        return result
+
+    monkeypatch.setattr(search._client, "set_model_version_tag", wrapper)
+
+
+def test_baseline_champion_version_recorded_across_promotions(tmp_path):
+    X, y = make_data()
+    # v1: first promotion of a deterministically weak champion
+    weak = make_search(
+        tmp_path, **search_kw(tmp_path),
+        param_distributions={
+            "model__learning_rate": FloatDistribution(1e-6, 1e-5, log=True),
+            "model__num_leaves": IntDistribution(2, 4),
+            "model__reg_alpha": DISTS["model__reg_alpha"],
+        },
+    ).fit(X, y)
+    assert weak.promote(X, y).decision == promotion.DECISION_FIRST
+    # v2: challenger promoted
+    strong = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    assert strong.promote(X, y).decision == promotion.DECISION_CHALLENGER
+    # v3: champion retained
+    s3 = make_search(tmp_path, **search_kw(tmp_path),
+                     promotion_margin=1e9).fit(X, y)
+    assert s3.promote(X, y).decision == promotion.DECISION_RETAINED
+
+    client = s3._client
+    assert client.get_model_version(
+        MODEL, 1).tags["baseline_champion_version"] == "none"
+    assert client.get_model_version(
+        MODEL, 2).tags["baseline_champion_version"] == "1"
+    assert client.get_model_version(
+        MODEL, 3).tags["baseline_champion_version"] == "2"
+
+
+def test_concurrent_champion_change_fails_loudly(tmp_path, monkeypatch):
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)  # v1 champion
+    s2 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+
+    def move_alias(client):
+        # another session registers and champions v3 mid-promotion
+        source = client.get_model_version(MODEL, 1).source
+        racer = client.create_model_version(MODEL, source=source)
+        client.set_registered_model_alias(MODEL, "champion", racer.version)
+
+    race_alias_move(s2, monkeypatch, move_alias)
+    with pytest.raises(promotion.ConcurrentPromotionError, match=MODEL):
+        s2.promote(X, y)
+
+    client = s2._client
+    alias = client.get_model_version_by_alias(MODEL, "champion")
+    assert alias.version == 3  # the racer's version stays champion
+    # s2's version (2) stays registered but is marked conflicted
+    tags = client.get_model_version(MODEL, 2).tags
+    assert tags["decision"] == promotion.DECISION_CONFLICT
+    assert tags[promotion.PROMOTION_STATUS_TAG] == "conflict"
+    run = client.get_run(s2.parent_run_id_)
+    assert promotion.CONFLICT_TAG in run.data.tags
+    assert "1" in run.data.tags[promotion.CONFLICT_TAG]  # the baseline
+    assert "3" in run.data.tags[promotion.CONFLICT_TAG]  # the new champion
+    # no decision was recorded on the run
+    assert "promotion_decision" not in run.data.params
+    assert "champion_version" not in run.data.params
+
+
+def test_first_promotion_race_fails_loudly(tmp_path, monkeypatch):
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+
+    def register_first_champion(client):
+        racer = client.create_model_version(
+            MODEL, source=f"runs:/{s1.parent_run_id_}/model")
+        client.set_registered_model_alias(MODEL, "champion", racer.version)
+
+    race_alias_move(s1, monkeypatch, register_first_champion)
+    with pytest.raises(promotion.ConcurrentPromotionError, match=MODEL):
+        s1.promote(X, y)
+    client = s1._client
+    alias = client.get_model_version_by_alias(MODEL, "champion")
+    assert alias.version == 2  # the racer's version stays champion
+    # s1's own version (1) is the one marked conflicted
+    tags = client.get_model_version(MODEL, 1).tags
+    assert tags["decision"] == promotion.DECISION_CONFLICT
+    assert tags[promotion.PROMOTION_STATUS_TAG] == "conflict"
+
+
+def test_foreign_champion_during_promotion_is_a_conflict(tmp_path, monkeypatch):
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+    s2 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+
+    def move_to_foreign(client):
+        # a version without any of this system's tags
+        source = client.get_model_version(MODEL, 1).source
+        foreign = client.create_model_version(MODEL, source=source)
+        client.set_registered_model_alias(MODEL, "champion", foreign.version)
+
+    race_alias_move(s2, monkeypatch, move_to_foreign)
+    # the concurrent-promotion error, not the missing-config-tag error
+    with pytest.raises(promotion.ConcurrentPromotionError, match=MODEL):
+        s2.promote(X, y)
+
+
+def test_no_contention_records_no_conflict(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    outcome = s.promote(X, y)
+    client = s._client
+    run = client.get_run(s.parent_run_id_)
+    assert promotion.CONFLICT_TAG not in run.data.tags
+    tags = client.get_model_version(
+        MODEL, outcome.champion_version).tags
+    assert promotion.PROMOTION_STATUS_TAG not in tags
+    assert run.data.params["promotion_decision"] == outcome.decision
+
+
+def test_promote_after_conflict_fails_without_registry_change(
+    tmp_path, monkeypatch
+):
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+    s2 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+
+    def move_alias(client):
+        source = client.get_model_version(MODEL, 1).source
+        racer = client.create_model_version(MODEL, source=source)
+        client.set_registered_model_alias(MODEL, "champion", racer.version)
+
+    race_alias_move(s2, monkeypatch, move_alias)
+    with pytest.raises(promotion.ConcurrentPromotionError):
+        s2.promote(X, y)
+
+    client = s2._client
+    versions_before = {
+        (v.version, tuple(sorted(v.tags.items())))
+        for v in client.search_model_versions(f"name='{MODEL}'")
+    }
+    alias_before = client.get_model_version_by_alias(MODEL, "champion").version
+    with pytest.raises(ValueError, match="re-fit"):
+        s2.promote(X, y)
+    versions_after = {
+        (v.version, tuple(sorted(v.tags.items())))
+        for v in client.search_model_versions(f"name='{MODEL}'")
+    }
+    assert versions_after == versions_before
+    assert client.get_model_version_by_alias(
+        MODEL, "champion").version == alias_before
+
+
+def test_string_version_numbers_from_rest_store_are_not_a_conflict(
+    tmp_path, monkeypatch
+):
+    """The REST store returns version numbers as strings; the champion
+    re-check must not read that as a concurrent change."""
+    X, y = make_data()
+    s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+    s2 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+
+    real_get_champion = promotion.get_champion
+
+    def string_version_champion(client, model_name):
+        champ = real_get_champion(client, model_name)
+        if champ is None:
+            return None
+        return promotion.ChampionInfo(
+            config=champ.config, version=str(champ.version),
+            estimator_identity=champ.estimator_identity,
+        )
+
+    monkeypatch.setattr(promotion, "get_champion", string_version_champion)
+    outcome = s2.promote(X, y)
+    assert outcome.decision in (promotion.DECISION_CHALLENGER,
+                                promotion.DECISION_RETAINED)
+    run = s2._client.get_run(s2.parent_run_id_)
+    assert promotion.CONFLICT_TAG not in run.data.tags

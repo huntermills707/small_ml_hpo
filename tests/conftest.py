@@ -4,6 +4,15 @@ import os
 import shutil
 import tempfile
 
+# Ray's `uv run` integration (on by default) runs every Ray session's
+# workers through `uv run` in a copy of the working directory, which builds
+# a fresh ~1 GB .venv per ray.init under RAY_TMPDIR; a full test run then
+# fills a 16 GB /tmp. The tests start local Ray clusters with this very
+# interpreter, so the integration buys nothing here (hpo_template still
+# ships to clusters via py_modules). Ray reads the flag at import time, so
+# it is set before anything imports ray; an explicit setting wins.
+os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
+
 import numpy as np
 import pandas as pd
 import pytest

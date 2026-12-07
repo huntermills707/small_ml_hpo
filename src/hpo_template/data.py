@@ -94,6 +94,7 @@ def log_dataset_input(
     """
     import mlflow
     from mlflow.entities import DatasetInput, InputTag
+    from mlflow.exceptions import MlflowException
 
     digest = data_digest(X, y)
     dataset_digest = digest[:36]
@@ -114,9 +115,15 @@ def log_dataset_input(
             name=name,
             digest=dataset_digest,
         )
-    client.log_inputs(
-        run_id,
-        [DatasetInput(ds._to_mlflow_entity(),
-                      tags=[InputTag(key="context", value=context)])],
-    )
+    inputs = [DatasetInput(ds._to_mlflow_entity(),
+                           tags=[InputTag(key="context", value=context)])]
+    try:
+        client.log_inputs(run_id, inputs)
+    except MlflowException:
+        # Two sessions sharing one experiment can insert the same
+        # (experiment, name, digest) dataset row concurrently; the loser
+        # gets a unique-constraint error. The row exists by now, so one
+        # retry records just the input association; any other error fails
+        # again here and propagates.
+        client.log_inputs(run_id, inputs)
     return digest

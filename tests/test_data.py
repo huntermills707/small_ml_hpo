@@ -7,6 +7,7 @@ import pytest
 from hpo_template import tracking
 from hpo_template.data import data_digest, feature_schema, log_dataset_input
 from hpo_template.split import temporal_split
+from tests.conftest import make_tiny_xy
 
 
 def month_frame(n_months: int = 9) -> pd.DataFrame:
@@ -190,3 +191,37 @@ def test_column_order_changes_digest():
     X, y = xy(month_frame())
     swapped = X[list(reversed(X.columns))]
     assert data_digest(X, y) != data_digest(swapped, y)
+
+
+def test_log_dataset_input_retries_concurrent_dataset_insert(tmp_path,
+                                                             monkeypatch):
+    """Two sessions logging the same dataset to one experiment race on the
+    dataset row; the loser retries once and records the association."""
+    from mlflow.exceptions import MlflowException
+
+    from hpo_template import data as data_mod
+    from hpo_template import tracking
+
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    exp_id = client.create_experiment("ds_race")
+    run = client.create_run(exp_id)
+
+    real_log_inputs = client.log_inputs
+    calls = []
+
+    def fail_once(run_id, inputs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise MlflowException("duplicate key value violates unique "
+                                  "constraint \"dataset_pk\"")
+        return real_log_inputs(run_id, inputs)
+
+    monkeypatch.setattr(client, "log_inputs", fail_once)
+    X, y = make_tiny_xy()
+    digest = data_mod.log_dataset_input(
+        client, run.info.run_id, X, y, name="test", context="test",
+    )
+    assert len(calls) == 2
+    assert digest == data_mod.data_digest(X, y)
+    logged = client.get_run(run.info.run_id)
+    assert logged is not None
