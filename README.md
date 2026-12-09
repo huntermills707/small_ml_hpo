@@ -619,8 +619,12 @@ stores written by the old template:
 
 ```bash
 uv sync
-uv run pytest
+uv run pytest                 # fast tests only (seconds, no Ray searches)
+uv run pytest -m "not k8s"    # everything CI runs, slow integration tests included
 ```
+
+Tests that run real Ray Tune searches, demo sessions or a simulated cluster
+are marked `slow` and skipped by a plain `uv run pytest`.
 
 The demo tests use the cached dataset in `demo/data/` when it exists and
 download it otherwise. On a clean checkout with no network they are skipped,

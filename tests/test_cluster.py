@@ -230,6 +230,7 @@ def _big_node(node_id: str) -> dict:
     }
 
 
+@pytest.mark.slow
 def test_multi_node_local_storage_warns_and_tags_parent(tmp_path, monkeypatch):
     from hpo_template import tracking
     from tests.test_search import make_data, make_search

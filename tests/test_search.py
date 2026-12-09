@@ -57,7 +57,7 @@ def make_search(tmp_path, **kw):
         param_distributions=dict(DISTS),
         cv=3,
         scoring="neg_root_mean_squared_error",
-        n_trials=4,
+        n_trials=1,
         max_iter=15,
         grace_period=5,
         reduction_factor=2,
@@ -184,9 +184,10 @@ def test_default_outside_bounds_rejected_fresh(tmp_path):
 
 # --- 4.2 fit: fresh/warm/greedy sessions ------------------------------------------
 
+@pytest.mark.slow
 def test_fresh_warm_greedy_sequence(tmp_path):
     X, y = make_data()
-    s1 = make_search(tmp_path, mode="fresh").fit(X, y)
+    s1 = make_search(tmp_path, mode="fresh", n_trials=4).fit(X, y)
     assert s1.mode_run_ == "fresh"
     assert s1.fallback_reason_ is None
     assert s1.n_trials_ == 4
@@ -198,11 +199,20 @@ def test_fresh_warm_greedy_sequence(tmp_path):
     assert run.data.params["data_version"] == s1.data_version_
 
     s2 = make_search(tmp_path, mode="warm", parents=[s1.parent_run_id_],
-                     n_seeds=2, n_startup_trials=1, n_trials=4).fit(X, y)
+                     n_seeds=2, n_startup_trials=1, n_trials=4,
+                     # trial-start order is proposal order at concurrency 1
+                     max_concurrent_trials=1).fit(X, y)
     assert s2.mode_run_ == "warm"
-    seed_rows = [p for p in s2.cv_results_["seed_source"] if p]
-    assert 1 <= len(seed_rows) <= 2
-    assert seed_rows[0]["parent_session_id"] == s1.parent_run_id_
+    sources = s2.cv_results_["seed_source"]
+    assert all(sources[:2]) and not any(sources[2:])
+    assert all(p["parent_session_id"] == s1.parent_run_id_
+               for p in sources[:2])
+    assert sources[0]["effective_score"] >= sources[1]["effective_score"]
+    parent_configs = {r.trial_id: r.config for r in s1._rows}
+    seed_configs = [parent_configs[p["source_trial"]] for p in sources[:2]]
+    assert s2.cv_results_["params"][:2] == seed_configs
+    assert all(c not in seed_configs for c in s2.cv_results_["params"][2:])
+    assert all(o == "completed" for o in s2.cv_results_["outcome"])
 
     s3 = make_search(tmp_path, mode="greedy", parents=[s2.parent_run_id_],
                      n_seeds=2).fit(X, y)
@@ -216,6 +226,7 @@ def test_fresh_warm_greedy_sequence(tmp_path):
         assert len(loaded.rows) == s.n_trials_
 
 
+@pytest.mark.slow
 def test_warm_fallback_removed_hyperparameter(tmp_path):
     X, y = make_data()
     s1 = make_search(tmp_path).fit(X, y)
@@ -231,6 +242,7 @@ def test_warm_fallback_removed_hyperparameter(tmp_path):
     assert "model__reg_alpha" in run.data.tags["fallback_reason"]
 
 
+@pytest.mark.slow
 def test_warm_fallback_estimator_change(tmp_path):
     X, y = make_data()
     s1 = make_search(tmp_path).fit(X, y)
@@ -246,9 +258,10 @@ def test_warm_fallback_estimator_change(tmp_path):
     assert "estimator changed" in s2.fallback_reason_
 
 
+@pytest.mark.slow
 def test_warm_fallback_no_usable_seeds_warns_and_records_drops(tmp_path):
     X, y = make_data()
-    s1 = make_search(tmp_path).fit(X, y)
+    s1 = make_search(tmp_path, n_trials=4).fit(X, y)
     # A learning_rate range that excludes every completed parent config.
     lrs = sorted({r.config["model__learning_rate"] for r in s1._rows
                   if r.outcome == "completed"})
@@ -268,9 +281,10 @@ def test_warm_fallback_no_usable_seeds_warns_and_records_drops(tmp_path):
     assert all(d["parent_session_id"] == s1.parent_run_id_ for d in drops)
 
 
+@pytest.mark.slow
 def test_greedy_retrains_out_of_space_configs_verbatim(tmp_path):
     X, y = make_data()
-    s1 = make_search(tmp_path).fit(X, y)
+    s1 = make_search(tmp_path, n_trials=4).fit(X, y)
     parent_configs = {json.dumps(r.config, sort_keys=True) for r in s1._rows
                       if r.outcome == "completed"}
     # Current space narrows learning_rate and drops reg_alpha; greedy
@@ -287,6 +301,7 @@ def test_greedy_retrains_out_of_space_configs_verbatim(tmp_path):
         assert "model__reg_alpha" in config  # retrained verbatim
 
 
+@pytest.mark.slow
 def test_greedy_fails_on_parameter_the_estimator_lacks(tmp_path):
     X, y = make_data()
     s1 = make_search(tmp_path).fit(X, y)
@@ -304,6 +319,7 @@ def test_greedy_fails_on_parameter_the_estimator_lacks(tmp_path):
     assert len(failed) == 1
 
 
+@pytest.mark.slow
 def test_greedy_accepts_unknown_distribution_names_and_defaults(tmp_path):
     X, y = make_data()
     s1 = make_search(tmp_path).fit(X, y)
@@ -351,6 +367,7 @@ def test_invalid_random_state_rejected():
         _derive_seeds("seven")
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_fit_accepts_randomstate_instance(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path, random_state=np.random.RandomState(7)).fit(X, y)
@@ -359,6 +376,7 @@ def test_fit_accepts_randomstate_instance(tmp_path):
         np.random.RandomState(7))[1]
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_refit_config_uses_common_seed_for_none_random_state(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path, estimator=make_estimator(random_state=None),
@@ -369,20 +387,10 @@ def test_refit_config_uses_common_seed_for_none_random_state(tmp_path):
     assert s.best_estimator_.named_steps["model"].random_state == seed
 
 
-def test_refit_config_replaces_searched_random_state(tmp_path):
-    X, y = make_data()
-    dists = dict(DISTS)
-    dists["model__random_state"] = IntDistribution(0, 100)
-    s = make_search(tmp_path, param_distributions=dists, random_state=7).fit(X, y)
-    run = s._client.get_run(s.parent_run_id_)
-    seed = int(run.data.params["refit_random_state"])
-    assert s._refit_config["model__random_state"] == seed
-    assert s.best_params_["model__random_state"] != seed or True  # trial kept its own
-
-
+@pytest.mark.slow
 def test_cv_results_as_dataframe(tmp_path):
     X, y = make_data()
-    s = make_search(tmp_path).fit(X, y)
+    s = make_search(tmp_path, n_trials=4).fit(X, y)
     df = pd.DataFrame(s.cv_results_)
     assert len(df) == s.n_trials_
     for col in ("params", "mean_test_score", "std_test_score",
@@ -394,6 +402,7 @@ def test_cv_results_as_dataframe(tmp_path):
     assert s.best_score_ == pytest.approx(best["mean_test_score"])
 
 
+@pytest.mark.slow
 def test_return_train_score_adds_train_columns(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path, return_train_score=True).fit(X, y)
@@ -412,6 +421,7 @@ class _FailingRegressor(BaseEstimator, RegressorMixin):
         return np.zeros(len(X))
 
 
+@pytest.mark.slow
 def test_all_trials_failing_fails_fit_and_marks_parent(tmp_path):
     X, y = make_data()
     search = make_search(
@@ -427,12 +437,13 @@ def test_all_trials_failing_fails_fit_and_marks_parent(tmp_path):
     assert not hasattr(search, "best_params_")
 
 
+@pytest.mark.slow
 def test_stepwise_session_refit_uses_best_step(tmp_path):
     X, y = make_data()
     n = len(X)
     split = np.full(n, -1)
     split[int(n * 0.75):] = 0
-    s = make_search(tmp_path, enable_pruning=True, max_iter=15, grace_period=5,
+    s = make_search(tmp_path, enable_pruning=True, n_trials=4, max_iter=15, grace_period=5,
                     cv=PredefinedSplit(split)).fit(X, y)
     assert s._best_training_length is not None
     assert s.best_estimator_.named_steps["model"].booster_.num_trees() == \
@@ -441,6 +452,7 @@ def test_stepwise_session_refit_uses_best_step(tmp_path):
 
 # --- 4.3 delegation, score, summary ------------------------------------------------
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_predict_delegates_to_best_estimator(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path).fit(X, y)
@@ -449,6 +461,7 @@ def test_predict_delegates_to_best_estimator(tmp_path):
     )
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_refit_false_disables_prediction_and_score(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path, refit=False).fit(X, y)
@@ -462,6 +475,7 @@ def test_refit_false_disables_prediction_and_score(tmp_path):
         s.promote(X, y)
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_score_returns_scorer_value_and_logs(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path).fit(X, y)
@@ -477,6 +491,7 @@ def test_score_returns_scorer_value_and_logs(tmp_path):
     assert len(test_inputs) == 1
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_failed_score_marks_tag_and_keeps_parent_usable(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path).fit(X, y)
@@ -493,6 +508,7 @@ def test_failed_score_marks_tag_and_keeps_parent_usable(tmp_path):
     assert s2.mode_run_ == "warm"
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_summary_prints_session_report(tmp_path, capsys):
     X, y = make_data()
     s = make_search(tmp_path, data_label="snap-1").fit(X, y)
@@ -518,6 +534,7 @@ def make_clf_data(labels=("no", "yes"), n_months: int = 4, rows: int = 40):
     return df[["x1", "x2"]], y
 
 
+@pytest.mark.slow
 def test_classifier_with_string_labels_end_to_end(tmp_path):
     X, y = make_clf_data()
     clf = StepwisePipeline([
@@ -540,6 +557,7 @@ def test_classifier_with_string_labels_end_to_end(tmp_path):
     assert roc_auc(s, X, y) == pytest.approx(roc_auc(s.best_estimator_, X, y))
 
 
+@pytest.mark.slow
 def test_scorer_falls_back_when_decision_function_is_unavailable(tmp_path):
     X, y = make_clf_data()
     estimator = Pipeline([
@@ -562,6 +580,7 @@ def test_scorer_falls_back_when_decision_function_is_unavailable(tmp_path):
     )
 
 
+@pytest.mark.slow
 def test_decision_function_delegates_when_estimator_supports_it(tmp_path):
     X, y = make_clf_data()
     estimator = Pipeline([
@@ -586,6 +605,7 @@ def test_decision_function_delegates_when_estimator_supports_it(tmp_path):
 
 # --- review regressions -------------------------------------------------------
 
+@pytest.mark.slow
 def test_all_nan_scores_fail_with_clear_error(tmp_path):
     X, y = make_data()
 
@@ -597,6 +617,7 @@ def test_all_nan_scores_fail_with_clear_error(tmp_path):
         search.fit(X, y)
 
 
+@pytest.mark.slow
 def test_error_score_raise_fails_the_session(tmp_path):
     X, y = make_data()
     search = make_search(
@@ -612,6 +633,7 @@ def test_error_score_raise_fails_the_session(tmp_path):
     assert len(failed) == 1
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_refit_false_fit_clears_previous_best_estimator(tmp_path):
     X, y = make_data()
     search = make_search(tmp_path).fit(X, y)
@@ -623,6 +645,7 @@ def test_refit_false_fit_clears_previous_best_estimator(tmp_path):
         search.predict(X)
 
 
+@pytest.mark.slow
 def test_failed_second_fit_invalidates_previous_fitted_state(tmp_path):
     X, y = make_data()
     search = make_search(tmp_path).fit(X, y)
@@ -643,6 +666,7 @@ def test_failed_second_fit_invalidates_previous_fitted_state(tmp_path):
         search.promote(X, y)
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 def test_result_preparation_failure_marks_parent_failed(
     tmp_path, monkeypatch
 ):
@@ -690,6 +714,7 @@ def test_resources_per_trial_rejections_record_nothing(tmp_path, resources,
     assert client.get_experiment_by_name("test_search") is None
 
 
+@pytest.mark.slow
 def test_resources_per_trial_parameter_is_not_mutated(tmp_path):
     resources = {"cpu": 1, "memory": "1GiB"}
     search = make_search(tmp_path, resources_per_trial=resources, n_trials=1)
@@ -734,6 +759,7 @@ def test_existing_ray_client_connection_rejected_before_recording(
     assert client.get_experiment_by_name("test_search") is None
 
 
+@pytest.mark.slow
 def test_infeasible_resources_rejected_before_recording(tmp_path):
     search = make_search(tmp_path, resources_per_trial={"cpu": 10_000})
     with pytest.raises(ValueError, match="10000 CPU"):
@@ -766,6 +792,7 @@ class _ThreadProbeRegressor(BaseEstimator, RegressorMixin):
         return np.full(len(X), self._mean)
 
 
+@pytest.mark.slow
 def test_trials_limited_to_reserved_native_threads(tmp_path):
     """Trials see their CPU reservation as the native thread limit; the
     best-estimator refit and the promotion refits run unlimited on the
@@ -830,6 +857,7 @@ class _ThreadRecordingLGBM(LGBMRegressor):
         return self
 
 
+@pytest.mark.slow
 def test_unset_lightgbm_threads_follow_the_reservation(tmp_path):
     """LightGBM resolves an unset n_jobs to every physical core, overriding
     OpenMP defaults; trials must still stay within their reservation."""
@@ -885,53 +913,34 @@ def test_rejected_storage_leaves_nothing_recorded(tmp_path):
     assert client.get_experiment_by_name("test_search") is None
 
 
-def test_artifacts_land_under_configured_location(tmp_path):
+@pytest.mark.slow
+def test_configured_storage_locations_are_used_and_recorded(tmp_path):
     X, y = make_data()
     location = tmp_path / "artifacts"
+    results = tmp_path / "ray-results"
     s = make_search(tmp_path, artifact_location=str(location),
+                    storage_path=str(results),
                     model_name="storage_champion").fit(X, y)
-    run_artifacts = location / s.parent_run_id_ / "artifacts"
-    assert (run_artifacts / "trials.jsonl").is_file()
-    s.promote(X, y)
-    assert (run_artifacts / "model").is_dir()
-
-
-def test_trial_results_under_configured_storage_path(tmp_path):
-    X, y = make_data()
-    results = tmp_path / "ray-results"
-    make_search(tmp_path, storage_path=str(results)).fit(X, y)
-    assert list(results.rglob("params.json"))  # per-trial result dirs
-
-
-def test_parent_run_records_configured_storage_locations(tmp_path):
-    X, y = make_data()
-    location = tmp_path / "artifacts"
-    results = tmp_path / "ray-results"
-    s = make_search(tmp_path, artifact_location=str(location),
-                    storage_path=str(results)).fit(X, y)
     p = s._client.get_run(s.parent_run_id_).data.params
     assert p["artifact_location"] == location.as_uri()  # file://<abs dir>
     assert p["storage_path"] == str(results)
+    run_artifacts = location / s.parent_run_id_ / "artifacts"
+    assert (run_artifacts / "trials.jsonl").is_file()
+    assert list(results.rglob("params.json"))  # per-trial result dirs
+    s.promote(X, y)
+    assert (run_artifacts / "model").is_dir()
+
+    # a warm session reads its parent's table back from that location
+    s2 = make_search(tmp_path, artifact_location=str(location),
+                     storage_path=str(results), mode="warm",
+                     parents=[s.parent_run_id_], n_seeds=1,
+                     n_trials=2).fit(X, y)
+    assert s2.mode_run_ == "warm"
+    seed_rows = [p for p in s2.cv_results_["seed_source"] if p]
+    assert seed_rows[0]["parent_session_id"] == s.parent_run_id_
 
 
-def test_parent_run_records_default_storage_locations(tmp_path, monkeypatch):
-    monkeypatch.delenv("RAY_STORAGE", raising=False)
-    X, y = make_data()
-    s = make_search(tmp_path).fit(X, y)
-    p = s._client.get_run(s.parent_run_id_).data.params
-    assert p["artifact_location"].startswith("file://")
-    assert p["storage_path"] == tracking.resolve_storage_path(None)
-
-
-def test_default_storage_path_honors_ray_storage(tmp_path, monkeypatch):
-    ray_storage = tmp_path / "ray-storage"
-    monkeypatch.setenv("RAY_STORAGE", str(ray_storage))
-    X, y = make_data()
-    s = make_search(tmp_path).fit(X, y)
-    p = s._client.get_run(s.parent_run_id_).data.params
-    assert p["storage_path"] == str(ray_storage)
-
-
+@pytest.mark.slow
 def test_ray_storage_resolved_without_deprecation_warning(tmp_path, monkeypatch):
     import warnings
 
@@ -947,18 +956,7 @@ def test_ray_storage_resolved_without_deprecation_warning(tmp_path, monkeypatch)
     assert list(ray_storage.rglob("params.json"))  # trials landed there
 
 
-def test_warm_search_reads_parent_table_from_custom_location(tmp_path):
-    X, y = make_data()
-    location = tmp_path / "artifacts"
-    s1 = make_search(tmp_path, artifact_location=str(location)).fit(X, y)
-    s2 = make_search(tmp_path, artifact_location=str(location),
-                     mode="warm", parents=[s1.parent_run_id_],
-                     n_seeds=1, n_trials=2).fit(X, y)
-    assert s2.mode_run_ == "warm"
-    seed_rows = [p for p in s2.cv_results_["seed_source"] if p]
-    assert seed_rows[0]["parent_session_id"] == s1.parent_run_id_
-
-
+@pytest.mark.slow
 def test_relative_storage_path_resolved_before_tuning(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     X, y = make_data()

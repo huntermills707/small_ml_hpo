@@ -3,6 +3,7 @@
 import os
 import shutil
 import tempfile
+from types import SimpleNamespace
 
 # Ray's `uv run` integration (on by default) runs every Ray session's
 # workers through `uv run` in a copy of the working directory, which builds
@@ -16,10 +17,6 @@ os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
 import numpy as np
 import pandas as pd
 import pytest
-from lightgbm import LGBMRegressor
-from optuna.distributions import FloatDistribution, IntDistribution
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -52,6 +49,30 @@ def ray_temp_dir():
         shutil.rmtree(path, ignore_errors=True)
 
 
+@pytest.fixture(autouse=True)
+def _unmarked_tests_do_not_start_ray(request):
+    """Keep the default (fast) run honest: starting Ray needs ``slow``.
+
+    Catches a test that would start Ray itself; in a full run a test can
+    still reuse Ray started by an earlier slow test, so check new tests
+    with a plain ``pytest`` run, which selects no slow tests.
+    """
+    if (request.node.get_closest_marker("slow")
+            or request.node.get_closest_marker("k8s")):
+        yield
+        return
+    import ray
+
+    def refuse(*args, **kwargs):
+        pytest.fail("this test starts Ray: mark it @pytest.mark.slow",
+                    pytrace=False)
+
+    # not the monkeypatch fixture: tests may call monkeypatch.undo()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ray, "init", refuse)
+        yield
+
+
 def make_tiny_frame(seed: int = 42, n_months: int = 10, rows_per_month: int = 50) -> pd.DataFrame:
     """Ten months, 50 rows each; y is a noisy linear signal of two features."""
     rng = np.random.default_rng(seed)
@@ -72,35 +93,48 @@ def make_tiny_xy(seed: int = 42, n_months: int = 8):
     return X, y
 
 
-@pytest.fixture(scope="session")
-def tiny_estimator() -> Pipeline:
-    return Pipeline([
-        ("scale", StandardScaler()),
-        ("model", LGBMRegressor(n_estimators=30, verbosity=-1)),
-    ])
-
-
-@pytest.fixture(scope="session")
-def tiny_distributions() -> dict:
-    return {
-        "model__learning_rate": FloatDistribution(low=0.01, high=0.3, log=True),
-        "model__num_leaves": IntDistribution(low=2, high=64),
-        "model__reg_alpha": FloatDistribution(low=1e-8, high=10.0, log=True),
-    }
-
-
-@pytest.fixture(scope="session")
-def tiny_defaults() -> dict:
-    return {
-        "model__learning_rate": 0.05,
-        "model__num_leaves": 16,
-        "model__reg_alpha": 1e-3,
-    }
-
-
 def good_config(lr: float = 0.05, leaves: int = 8, alpha: float = 1e-3) -> dict:
     return {
         "model__learning_rate": lr,
         "model__num_leaves": leaves,
         "model__reg_alpha": alpha,
     }
+
+
+@pytest.fixture
+def in_process_tuning():
+    """Replace Ray scheduling and trial execution with one completed trial.
+
+    The rest of ``fit`` (parent run, trials table, refit, promotion
+    snapshot) and all of ``promote`` run for real against a real store.
+    For tests of what happens around tuning (registry state machine,
+    delegation, scoring, seeding), not of the search itself. No child
+    runs are recorded.
+    """
+    sessions = []
+
+    def run_tuning(*, folds, **_):
+        from hpo_template import tuning
+
+        recorder = tuning.TrialRecorder()  # the real record format
+        trial = SimpleNamespace(trial_id=f"fake{len(sessions):04d}",
+                                config=good_config())
+        recorder.on_trial_start(0, [], trial)
+        recorder.on_trial_result(0, [], trial, {
+            "score": -1.0, "split_scores": [-1.0] * len(folds),
+            "outcome": "completed",
+        })
+        sessions.append(trial)
+        return None, recorder
+
+    # not the monkeypatch fixture: tests call monkeypatch.undo() to lift
+    # their injected failures, which must leave the double in place
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("hpo_template.cluster.connect",
+                      lambda address: "in-process")
+        patch.setattr("hpo_template.cluster.check_feasible",
+                      lambda resources: None)
+        patch.setattr("hpo_template.cluster.alive_nodes", lambda: [])
+        patch.setattr("hpo_template.tuning.run_tuning", run_tuning)
+        yield sessions
+    assert sessions, "the in-process tuning double was never used"
