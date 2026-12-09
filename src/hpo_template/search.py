@@ -17,6 +17,7 @@ seeds, tracking, scoring, refit, promotion — lives once in ``_BaseSearch``.
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import numbers
@@ -1102,18 +1103,21 @@ class HoldoutSearch(_BaseSearch):
         else:
             cv_ = check_cv(validation, y=y,
                            classifier=is_classifier(self.estimator))
-            folds = list(cv_.split(X, y, groups))
+            # Consume at most two splits: a multi-fold splitter (e.g.
+            # LeaveOneOut on a large frame) is rejected without
+            # materializing and holding every fold's index arrays.
+            folds = list(itertools.islice(cv_.split(X, y, groups), 2))
             description = tracking.describe_cv(validation)
         if not folds:
             raise ValueError(
                 "the holdout search needs exactly one validation split, "
                 "but validation yields none"
             )
-        if len(folds) != 1:
+        if len(folds) > 1:
             raise ValueError(
                 "the holdout search needs exactly one validation split, "
-                f"but validation yields {len(folds)}; multi-fold "
-                "validation uses the cross-validation search (CVSearch)"
+                "but validation yields several; multi-fold validation "
+                "uses the cross-validation search (CVSearch)"
             )
         train_idx, val_idx = folds[0]
         if len(train_idx) == 0:
