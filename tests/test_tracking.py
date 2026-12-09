@@ -29,6 +29,7 @@ def client(tracking_uri):
 
 # --- parent run fields and status -----------------------------------------------
 
+@pytest.mark.slow
 def test_parent_run_records_every_field(tmp_path, monkeypatch):
     monkeypatch.delenv("RAY_STORAGE", raising=False)
     X, y = make_data()
@@ -56,6 +57,9 @@ def test_parent_run_records_every_field(tmp_path, monkeypatch):
     assert p["data_version"] == s.data_version_
     assert p["data_label"] == "2012-03"
     assert len(p["space_fingerprint"]) == 64
+    # the digest is of the folds the session materialized (cv=3: KFold)
+    assert p["cv_folds_digest"] == tracking.folds_digest(
+        list(KFold(n_splits=3).split(X, y)))
     assert p["max_concurrent_trials"] == "2"  # make_search default
     assert json.loads(p["resources_per_trial"]) == {"cpu": 1, "memory": 0}
     assert p["ray_address"]
@@ -130,6 +134,7 @@ def test_fail_parent_terminates_when_error_tagging_fails(client, monkeypatch):
 
 # --- child runs and the trials table ----------------------------------------------
 
+@pytest.mark.slow
 def test_child_runs_and_trials_table_describe_the_session(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path, n_trials=2).fit(X, y)
@@ -168,6 +173,7 @@ def test_child_runs_and_trials_table_describe_the_session(tmp_path):
         assert row.data_version == s.data_version_
 
 
+@pytest.mark.slow
 def test_stepwise_child_runs_record_per_step_history(tmp_path):
     X, y = make_data()
     n = len(X)
@@ -212,6 +218,7 @@ def test_unknown_parent_id_rejected(client):
         tracking.load_parent_session(client, "no-such-id")
 
 
+@pytest.mark.slow
 def test_failed_parent_rejected_with_status(tmp_path):
     X, y = make_data()
     search = make_search(
@@ -260,6 +267,7 @@ def test_parent_without_trials_table_rejected(client):
 
 # --- concurrency, resources and placement recording (trial-resources spec) -------
 
+@pytest.mark.slow
 def test_parent_run_records_concurrency_resources_and_address(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path, max_concurrent_trials=2,
@@ -287,6 +295,7 @@ class _SetParamsFailsRegressor:
         return self
 
 
+@pytest.mark.slow
 def test_trial_failing_before_first_report_records_unknown_node(tmp_path):
     X, y = make_data()
     search = make_search(
@@ -312,27 +321,21 @@ def test_trial_failing_before_first_report_records_unknown_node(tmp_path):
 
 # --- CV and scorer provenance ---------------------------------------------------------
 
-def test_unseeded_shuffled_kfold_gives_different_fold_digests(tmp_path):
+def test_unseeded_shuffled_kfold_gives_different_fold_digests():
     X, y = make_data()
-    digest_params = []
-    for i in range(2):
-        s = make_search(tmp_path, cv=KFold(n_splits=3, shuffle=True)).fit(X, y)
-        run = s._client.get_run(s.parent_run_id_)
-        digest_params.append(run.data.params["cv_folds_digest"])
-        assert run.data.params["data_version"] == s.data_version_
-    assert digest_params[0] != digest_params[1]
+    cv = KFold(n_splits=3, shuffle=True)
+    assert tracking.folds_digest(list(cv.split(X, y))) != \
+        tracking.folds_digest(list(cv.split(X, y)))
 
 
-def test_seeded_shuffled_kfold_gives_same_fold_digest(tmp_path):
+def test_seeded_shuffled_kfold_gives_same_fold_digest():
     X, y = make_data()
-    digests = []
-    for i in range(2):
-        s = make_search(
-            tmp_path, cv=KFold(n_splits=3, shuffle=True, random_state=5)
-        ).fit(X, y)
-        run = s._client.get_run(s.parent_run_id_)
-        digests.append(run.data.params["cv_folds_digest"])
-    assert digests[0] == digests[1]
+    digests = {
+        tracking.folds_digest(list(
+            KFold(n_splits=3, shuffle=True, random_state=5).split(X, y)))
+        for _ in range(2)
+    }
+    assert len(digests) == 1
 
 
 def test_two_anonymous_scorers_have_different_descriptions():
@@ -369,6 +372,7 @@ def test_named_and_estimator_scorers_describe_simply():
     assert parsed["response_method"]
 
 
+@pytest.mark.slow
 def test_unserializable_scorer_config_marks_incomplete(tmp_path):
     X, y = make_data()
 

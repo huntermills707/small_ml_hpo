@@ -121,6 +121,7 @@ def _tune(tmp_path, name, *, mode_run="fresh", seeds=(), n_trials=4,
 
 # --- 3.1 single-fit path -----------------------------------------------------
 
+@pytest.mark.slow
 def test_single_fit_trials_complete_with_fold_scores(tmp_path):
     _, recorder = _tune(tmp_path, "single_fit", n_trials=3)
     records = recorder.records
@@ -135,6 +136,7 @@ def test_single_fit_trials_complete_with_fold_scores(tmp_path):
         assert rec.metric_value("score") < 0  # negated RMSE
 
 
+@pytest.mark.slow
 def test_stepwise_trials_report_steps_and_best_step(tmp_path):
     _, recorder = _tune(tmp_path, "stepwise", n_trials=2, enable_pruning=True,
                         max_iter=25, grace_period=25)
@@ -146,6 +148,7 @@ def test_stepwise_trials_report_steps_and_best_step(tmp_path):
         assert [r["steps"] for r in reports] == list(range(1, 26))
 
 
+@pytest.mark.slow
 def test_pruned_trial_recorded_as_pruned_not_failed(tmp_path):
     _, recorder = _tune(tmp_path, "prune", n_trials=10, enable_pruning=True,
                         max_iter=30, grace_period=5, reduction_factor=2,
@@ -167,6 +170,7 @@ class _FailingRegressor(BaseEstimator, RegressorMixin):
         return np.zeros(len(X))
 
 
+@pytest.mark.slow
 def test_failing_trial_recorded_failed_with_nan_error_score(tmp_path):
     X, y = _data()
     _, recorder = run_tuning(
@@ -184,6 +188,7 @@ def test_failing_trial_recorded_failed_with_nan_error_score(tmp_path):
         assert rec.metric_value("score") != rec.metric_value("score")  # NaN
 
 
+@pytest.mark.slow
 def test_error_score_raise_fails_the_run(tmp_path):
     X, y = _data()
     with pytest.raises(RuntimeError, match="error_score='raise'"):
@@ -231,6 +236,7 @@ def test_failed_placeholder_scores_do_not_become_optuna_observations():
     assert completed.values == [-2.0]
 
 
+@pytest.mark.slow
 def test_greedy_runs_exactly_the_seeds_unpruned(tmp_path):
     seed_cfgs = [good_config(), good_config(lr=0.08, leaves=12),
                  good_config(lr=0.03)]
@@ -331,6 +337,7 @@ class _ConcurrencyProbe(tune.Callback):
         self.active -= 1
 
 
+@pytest.mark.slow
 def test_max_concurrent_trials_caps_overlap(tmp_path):
     probe = _ConcurrencyProbe()
     _, recorder = _tune(tmp_path, "concurrency", n_trials=6,
@@ -341,6 +348,7 @@ def test_max_concurrent_trials_caps_overlap(tmp_path):
 
 # --- trial resources and placement (trial-resources spec) ------------------------
 
+@pytest.mark.slow
 def test_trial_reservation_equals_resolved_resources(tmp_path, monkeypatch):
     captured = []
     real_with_resources = tune.with_resources
@@ -355,6 +363,7 @@ def test_trial_reservation_equals_resolved_resources(tmp_path, monkeypatch):
     assert captured == [{"cpu": 2, "memory": 10**9}]
 
 
+@pytest.mark.slow
 def test_default_reservation_is_one_cpu(tmp_path, monkeypatch):
     captured = []
     real_with_resources = tune.with_resources
@@ -368,6 +377,7 @@ def test_default_reservation_is_one_cpu(tmp_path, monkeypatch):
     assert captured == [{"cpu": 1}]
 
 
+@pytest.mark.slow
 def test_every_recorded_result_carries_the_node_id(tmp_path):
     _, recorder = _tune(tmp_path, "node_id", n_trials=2)
     assert recorder.records
@@ -376,6 +386,7 @@ def test_every_recorded_result_carries_the_node_id(tmp_path):
         assert all(result.get("node_id") for result in rec.results)
 
 
+@pytest.mark.slow
 def test_failure_results_carry_the_node_id(tmp_path):
     X, y = _data()
     _, recorder = run_tuning(
@@ -435,6 +446,7 @@ def test_lightgbm_detection_does_not_depend_on_private_hook(monkeypatch):
     assert lgbm.get_params()["n_jobs"] == 2
 
 
+@pytest.mark.slow
 def test_full_length_stepwise_trial_records_best_score(tmp_path):
     """A trial that runs every step is stopped by ASHA at max_t; its recorded
     score must be the best step's, not the last."""
@@ -452,6 +464,7 @@ def test_full_length_stepwise_trial_records_best_score(tmp_path):
     assert rec.best_step == best_report["steps"]
 
 
+@pytest.mark.slow
 def test_all_nan_stepwise_trial_recorded_failed(tmp_path):
     def nan_scorer(estimator, X, y):
         return float("nan")
@@ -464,6 +477,7 @@ def test_all_nan_stepwise_trial_recorded_failed(tmp_path):
         assert rec.outcome(10) == "failed"
 
 
+@pytest.mark.slow
 def test_all_nan_single_fit_trial_recorded_failed(tmp_path):
     def nan_scorer(estimator, X, y):
         return float("nan")

@@ -40,9 +40,13 @@ packages = ["src/hpo_template"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Fast by default: plain `pytest` skips real Ray/MLflow integration runs.
+# `pytest -m "not k8s"` runs everything CI runs; `pytest -m k8s` the kind
+# suite. A later -m on the command line replaces this one.
+addopts = ["-m", "not slow and not k8s"]
 # keep tmp_path dirs only for failed tests (passing runs leave nothing behind)
 tmp_path_retention_policy = "failed"
 markers = [
-    "slow: long-running tests (e.g. a simulated multi-node Ray cluster)",
+    "slow: runs real Ray Tune searches, demo sessions or a simulated cluster; excluded by default, run in CI",
     "k8s: tests that need the local kind environment (deploy/kind/up.sh); skipped when it is unreachable",
 ]

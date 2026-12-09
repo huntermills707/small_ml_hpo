@@ -8,6 +8,8 @@ test_tracking.py and test_tuning.py.
 import re
 from pathlib import Path
 
+import pytest
+
 from hpo_template import HPOSearchCV
 
 README = Path(__file__).resolve().parent.parent / "README.md"
@@ -20,6 +22,7 @@ def _quickstart_code() -> str:
     return match.group(1)
 
 
+@pytest.mark.slow
 def test_readme_quickstart_runs_as_written(tmp_path, monkeypatch, capsys):
     # The quickstart resolves the tracking store from the environment.
     monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path}/mlflow.db")

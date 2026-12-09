@@ -265,6 +265,7 @@ def test_trial_flags_reach_the_search(data_home, monkeypatch):
     assert search.resources_per_trial == {"cpu": 2}
 
 
+@pytest.mark.slow
 def test_two_namespaces_on_one_store_are_isolated(data_home, tmp_path):
     uri = f"sqlite:///{tmp_path}/mlflow.db"
     from hpo_template import tracking
@@ -307,6 +308,7 @@ def _run_demo_subprocess(args, uri):
     )
 
 
+@pytest.mark.slow
 def test_walkthrough_as_separate_invocations(data_home, tmp_path):
     uri = f"sqlite:///{tmp_path}/mlflow.db"
     for n in (1, 2, 3, 4):

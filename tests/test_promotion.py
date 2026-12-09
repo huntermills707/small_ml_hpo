@@ -4,7 +4,6 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -14,9 +13,8 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from hpo_template import promotion, tracking, tuning
+from hpo_template import promotion, tracking
 from hpo_template.stepwise import StepwisePipeline
-from tests.conftest import good_config
 from tests.test_search import (
     DISTS,
     make_clf_data,
@@ -34,42 +32,6 @@ def search_kw(tmp_path, **kw):
     # one trial: these tests are about the registry, not the search
     kw.setdefault("n_trials", 1)
     return kw
-
-
-@pytest.fixture
-def in_process_tuning():
-    """Replace Ray scheduling and trial execution with one completed trial.
-
-    The rest of ``fit`` (parent run, trials table, refit, promotion
-    snapshot) and all of ``promote`` run for real against a real store.
-    For tests of the registry state machine, not of the search. No child
-    runs are recorded.
-    """
-    sessions = []
-
-    def run_tuning(*, folds, **_):
-        recorder = tuning.TrialRecorder()  # the real record format
-        trial = SimpleNamespace(trial_id=f"fake{len(sessions):04d}",
-                                config=good_config())
-        recorder.on_trial_start(0, [], trial)
-        recorder.on_trial_result(0, [], trial, {
-            "score": -1.0, "split_scores": [-1.0] * len(folds),
-            "outcome": "completed",
-        })
-        sessions.append(trial)
-        return None, recorder
-
-    # not the monkeypatch fixture: tests call monkeypatch.undo() to lift
-    # their injected failures, which must leave the double in place
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr("hpo_template.cluster.connect",
-                      lambda address: "in-process")
-        patch.setattr("hpo_template.cluster.check_feasible",
-                      lambda resources: None)
-        patch.setattr("hpo_template.cluster.alive_nodes", lambda: [])
-        patch.setattr("hpo_template.tuning.run_tuning", run_tuning)
-        yield sessions
-    assert sessions, "the in-process tuning double was never used"
 
 
 def test_beats_margin_maximize():
@@ -115,6 +77,7 @@ def test_promote_without_model_name_fails(tmp_path):
         s.promote(X, y)
 
 
+@pytest.mark.slow
 def test_first_promotion(tmp_path):
     X, y = make_data()
     s = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -140,6 +103,7 @@ def test_first_promotion(tmp_path):
     assert client.get_run(s.parent_run_id_).data.params["champion_version"] == "1"
 
 
+@pytest.mark.slow
 def test_challenger_promoted_then_config_read_back(tmp_path):
     X, y = make_data()
     # A deterministically weak first session: the searched learning rate is
@@ -166,6 +130,7 @@ def test_challenger_promoted_then_config_read_back(tmp_path):
     assert champion.config == outcome.config
 
 
+@pytest.mark.slow
 def test_champion_retained_within_margin_still_gains_version(tmp_path):
     X, y = make_data()
     s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -194,6 +159,7 @@ def test_second_promote_fails_without_changing_registry(tmp_path):
     assert len(versions) == 1
 
 
+@pytest.mark.slow
 def test_different_estimator_not_runnable_unless_allowed(tmp_path):
     X, y = make_data()
     s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -221,6 +187,7 @@ def test_different_estimator_not_runnable_unless_allowed(tmp_path):
     assert outcome.champion_version == 2
 
 
+@pytest.mark.slow
 def test_greedy_champion_with_space_removed_param_compared_verbatim(tmp_path):
     X, y = make_data()
     s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -241,6 +208,7 @@ def test_greedy_champion_with_space_removed_param_compared_verbatim(tmp_path):
     assert outcome.champion_test is not None
 
 
+@pytest.mark.slow
 def test_none_and_searched_random_states_align_on_common_seed(tmp_path):
     X, y = make_data()
     # Champion from a session whose estimator had random_state=None.
@@ -269,6 +237,7 @@ def test_none_and_searched_random_states_align_on_common_seed(tmp_path):
     assert registered["model__random_state"] == seed2
 
 
+@pytest.mark.slow
 def test_failed_promote_keeps_parent_finished_and_usable(tmp_path):
     X, y = make_data()
     s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -308,6 +277,7 @@ def test_promote_refits_champion_on_the_fit_data(tmp_path):
     assert outcome.champion_test is not None
 
 
+@pytest.mark.slow
 def test_registered_classifier_predicts_string_labels(tmp_path):
     import mlflow
 
@@ -326,6 +296,7 @@ def test_registered_classifier_predicts_string_labels(tmp_path):
     assert set(predictions) <= {"no", "yes"}
 
 
+@pytest.mark.usefixtures("in_process_tuning")
 @pytest.mark.usefixtures("in_process_tuning")
 def test_champion_without_config_tag_fails_loudly(tmp_path):
     X, y = make_data()
@@ -348,6 +319,7 @@ def test_get_champion_propagates_unexpected_errors():
         promotion.get_champion(FlakyClient(), MODEL)
 
 
+@pytest.mark.slow
 def test_overlapping_promotions_are_serialized(tmp_path):
     X, y = make_data()
     s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
@@ -496,6 +468,7 @@ def race_alias_move(search, monkeypatch, action):
     monkeypatch.setattr(search._client, "set_model_version_tag", wrapper)
 
 
+@pytest.mark.slow
 def test_baseline_champion_version_recorded_across_promotions(tmp_path):
     X, y = make_data()
     # v1: first promotion of a deterministically weak champion
@@ -526,6 +499,7 @@ def test_baseline_champion_version_recorded_across_promotions(tmp_path):
         MODEL, 3).tags["baseline_champion_version"] == "2"
 
 
+@pytest.mark.slow
 def test_concurrent_champion_change_fails_loudly(tmp_path, monkeypatch):
     X, y = make_data()
     s1 = make_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
