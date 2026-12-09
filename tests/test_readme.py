@@ -49,14 +49,23 @@ def _configured_search(section: str, monkeypatch) -> HPOSearchCV:
                       README.read_text(), re.S)
     assert match, f"README has no python block under {section!r}"
     fitted = []
-    monkeypatch.setattr(HPOSearchCV, "fit",
-                        lambda self, X, y=None, groups=None:
-                        fitted.append(self))
-    namespace = dict.fromkeys(
-        ("estimator", "param_distributions", "X_train", "y_train"))
+
+    def record_fit(self, X, y=None, groups=None):
+        fitted.append((self, X, y))
+        return self
+
+    monkeypatch.setattr(HPOSearchCV, "fit", record_fit)
+    # distinct sentinels, so swapped or missing fit arguments are caught
+    X_train, y_train = object(), object()
+    namespace = {"estimator": None, "param_distributions": None,
+                 "X_train": X_train, "y_train": y_train}
     exec(compile(match.group(1), str(README), "exec"), namespace)
-    assert fitted == [namespace["search"]]
-    return namespace["search"]
+    search = namespace["search"]
+    assert len(fitted) == 1
+    assert fitted[0][0] is search
+    assert fitted[0][1] is X_train
+    assert fitted[0][2] is y_train
+    return search
 
 
 def test_readme_shared_storage_example_configuration(monkeypatch):
