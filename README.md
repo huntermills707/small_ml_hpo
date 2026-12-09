@@ -21,10 +21,9 @@ import numpy as np
 import pandas as pd
 from lightgbm import LGBMRegressor
 from optuna.distributions import FloatDistribution, IntDistribution
-from sklearn.model_selection import PredefinedSplit
 from sklearn.preprocessing import StandardScaler
 
-from hpo_template import HPOSearchCV, StepwisePipeline
+from hpo_template import HoldoutSearch, StepwisePipeline
 
 # 1. Load and split your data (here: synthetic).
 rng = np.random.default_rng(0)
@@ -32,10 +31,6 @@ X = pd.DataFrame({"x1": rng.normal(size=400), "x2": rng.normal(size=400)})
 y = 2 * X["x1"] + X["x2"] + rng.normal(scale=0.1, size=400)
 X_train, X_test = X.iloc[:320], X.iloc[320:]
 y_train, y_test = y.iloc[:320], y.iloc[320:]
-
-# One validation split (the last 20% of the training rows) enables pruning.
-fold = np.full(len(X_train), -1)
-fold[-64:] = 0
 
 # 2. Define the pipeline and the search space.
 estimator = StepwisePipeline([
@@ -47,14 +42,13 @@ param_distributions = {
     "model__num_leaves": IntDistribution(8, 64),
 }
 
-# 3. Fit the search: one fit runs one HPO session.
-search = HPOSearchCV(
+# 3. Fit the search: one fit runs one HPO session. The last 20% of the
+# training rows are the validation split; pruning is on by default.
+search = HoldoutSearch(
     estimator,
     param_distributions,
-    cv=PredefinedSplit(fold),
     scoring="neg_root_mean_squared_error",
     n_trials=4,
-    enable_pruning=True,
     max_iter=100,
     random_state=0,
 )
@@ -86,13 +80,13 @@ Each `fit` runs exactly one session, in one mode:
 same in one process and across processes:
 
 ```python
-s1 = HPOSearchCV(estimator, param_distributions, ...).fit(X_train, y_train)
-s2 = HPOSearchCV(estimator, param_distributions, ...,
-                 mode="warm", parents=[s1.parent_run_id_],
-                 n_seeds=3, n_startup_trials=2, n_trials=8).fit(X_train, y_train)
-s3 = HPOSearchCV(estimator, param_distributions, ...,
-                 mode="greedy", parents=[s2.parent_run_id_],
-                 n_seeds=3).fit(X_train, y_train)
+s1 = HoldoutSearch(estimator, param_distributions, ...).fit(X_train, y_train)
+s2 = HoldoutSearch(estimator, param_distributions, ...,
+                   mode="warm", parents=[s1.parent_run_id_],
+                   n_seeds=3, n_startup_trials=2, n_trials=8).fit(X_train, y_train)
+s3 = HoldoutSearch(estimator, param_distributions, ...,
+                   mode="greedy", parents=[s2.parent_run_id_],
+                   n_seeds=3).fit(X_train, y_train)
 ```
 
 Mode-specific parameters: `n_trials` (total budget), `n_seeds` (configs
@@ -114,12 +108,36 @@ stream. As in scikit-learn, `random_state` takes an int, a NumPy
 `RandomState`, or `None` (draw from NumPy's global random state, so
 unseeded sessions differ).
 
-## Cross-validation and scoring
+## Validation and scoring
 
-`cv` accepts everything `sklearn.model_selection.check_cv` accepts: an
-integer, a splitter object, or an iterable of index pairs. `groups` passed to
-`fit(X, y, groups=...)` reach group-aware splitters. An integer `cv` with a
-classifier stratifies, as in scikit-learn.
+Two search classes share one session pipeline; they differ in how trials
+are validated:
+
+- **`HoldoutSearch`** scores every trial on one train/validation split.
+  `validation` is a fraction strictly between 0 and 1 (default `0.2`): the
+  last `ceil(fraction × n_rows)` rows, in the order given, are the
+  validation rows — never shuffled or stratified (Keras's
+  `validation_split` convention, chosen for temporally ordered data). It
+  also accepts a splitter yielding exactly one split or an iterable
+  holding exactly one train/validation index pair. Integers, booleans and
+  `None` are rejected — `validation=5` can never mean 5 folds.
+- **`CVSearch`** scores every trial as the mean over the folds of `cv`,
+  which accepts everything `sklearn.model_selection.check_cv` accepts: an
+  integer (`None` means 5-fold), a splitter object, or an iterable of
+  index pairs. An integer `cv` with a classifier stratifies, as in
+  scikit-learn.
+
+`groups` passed to `fit(X, y, groups=...)` reach group-aware splitters.
+Pick the alternative that matches your data:
+
+- classifiers wanting a shuffled single split:
+  `validation=StratifiedShuffleSplit(n_splits=1)`;
+- grouped data: `validation=GroupShuffleSplit(n_splits=1)` — combining a
+  fraction with `groups` is an error, because the fraction would ignore
+  them;
+- time-bucketed data, where a row-count cut can land mid-period:
+  `validation=PredefinedSplit(...)`, built from `temporal_split`, as the
+  demo does.
 
 `scoring` accepts a scorer name or scorer object; greater is always better,
 so error metrics go through their negated scorers
@@ -129,34 +147,40 @@ selection and promotion. `scoring=None` uses the estimator's own `score`.
 
 ## StepwisePipeline and pruning
 
-`enable_pruning=True` prunes poor trials early with ASHA, and requires:
+`HoldoutSearch` prunes poor trials early with ASHA, on by default
+(`enable_pruning=True`). It requires a `StepwisePipeline` whose final
+estimator trains step by step — LightGBM's scikit-learn estimators (one
+step per boosting round) or any estimator with `partial_fit` (one step per
+pass). Enabling pruning on anything else fails at `fit`, naming the final
+estimator and both ways out: `enable_pruning=False` (every trial is then a
+single fit and nothing is pruned) or `CVSearch`. `CVSearch` has no pruning
+parameters at all, so "pruning with multi-fold cross-validation" cannot be
+expressed. A final step such as `CalibratedClassifierCV` is not step-wise
+(a documented limitation): with it, use `enable_pruning=False` or
+`CVSearch`.
 
-- a `StepwisePipeline` whose final estimator trains step by step — LightGBM's
-  scikit-learn estimators (one step per boosting round) or any estimator with
-  `partial_fit` (one step per pass), and
-- a **single validation split** (`cv` yielding exactly one split, e.g.
-  `PredefinedSplit` or `ShuffleSplit(n_splits=1)`), which is how ASHA is
-  normally used.
-
-With multi-fold cross-validation, run with `enable_pruning=False`: every
-trial is then a single fit per fold and nothing is pruned. A final step such
-as `CalibratedClassifierCV` is not step-wise (a documented limitation); it
-runs unpruned.
-
-`max_iter` is ASHA's step budget (`max_t`), **not** an estimator setting: the
-search never changes the final estimator's parameters, so a fixed or searched
-LightGBM `n_estimators` is honored. Step-wise training ends at the
-estimator's own length, its configured early stopping (measured on the
-scorer value; `grace_period`/`reduction_factor` configure the pruning
-schedule), or `max_iter`, whichever comes first. The step with the best
-validation score is the trial's *training length*: the search's refit and
-promotion refits train the final estimator for exactly that many steps.
+`max_iter` is the search's step budget — counted in whatever one step is
+for the final estimator (a boosting round, a `partial_fit` pass, an
+epoch) — **not** an estimator setting: the search never changes the final
+estimator's parameters. For LightGBM finals, training ends at the
+estimator's own length (a fixed or searched `n_estimators`), its
+configured early stopping (measured on the scorer value), or `max_iter`,
+whichever comes first. For `partial_fit` finals, each step is one pass and
+training runs exactly `max_iter` passes — the estimator's own iteration
+limits and early stopping do not apply on this path — so set the budget to
+the pass count you want. `grace_period`/`reduction_factor` configure the
+pruning schedule. The step with the best validation score is the trial's
+*training length*: the search's refit and promotion refits train the final
+estimator for exactly that many steps. With pruning enabled, a trial's
+score — and so `best_score_` — is the best it reported at any step, which
+is not directly comparable with `CVSearch` scores.
 
 ## Classification
 
-Classifiers work as in scikit-learn: stratified folds for integer `cv`,
-scorers like `roc_auc`, `neg_log_loss` and `f1_macro`, and
-calibration/threshold meta-estimators inside the pipeline (unpruned). A
+Classifiers work as in scikit-learn: stratified folds for an integer `cv`
+on `CVSearch`, scorers like `roc_auc`, `neg_log_loss` and `f1_macro`, and
+calibration/threshold meta-estimators inside the pipeline (not step-wise,
+so run them with `enable_pruning=False` or `CVSearch`). A
 fitted search exposes `classes_`; `predict_proba` columns follow `classes_`
 order; models are trained on, and predict, the original labels — including
 registered champions loaded from the registry.
@@ -168,8 +192,9 @@ logged to the session's parent run as an MLflow **training dataset input**,
 and the data passed to `score`/`promote` as a **test dataset input**, each
 with a full-content digest (every row, in order, with column names and
 dtypes — MLflow's default digest only samples leading rows, so the template
-supplies its own). The CV splitter, a digest of the materialized folds, and
-a best-effort scorer description are recorded alongside, so sessions on
+supplies its own). The validation splitter (for both protocols, under the
+same recorded parameter), a digest of the materialized folds, and a
+best-effort scorer description are recorded alongside, so sessions on
 identical data with different folds or metrics are distinguishable. An
 optional `data_label` adds a human-readable name.
 
@@ -205,6 +230,12 @@ unless `allow_no_baseline=True`, which promotes the challenger with the
 decision "promoted without baseline". Each fitted search can be promoted
 once; failures are recorded on the parent run (`hpo.promotion_error`) without
 changing its completed status.
+
+A champion's training length comes only from the current session, across
+protocols too: a `CVSearch` promoting over a champion registered by a pruned
+`HoldoutSearch` refits the champion with one full-length fit rather than its
+best-step length, because the current session has no step-wise training to
+take a length from.
 
 ### Promotion concurrency
 
@@ -253,12 +284,17 @@ serialization is the contract and the re-check only a safety net.
 
 ## Tracking
 
-Every session is one parent run (parameters, search-space definition and
-fingerprint, estimator identity, CV and scorer provenance, data version) with
-one child run per trial and a `trials.jsonl` table. `fit` marks the parent
-FINISHED; `score` and `promote` log to it afterwards (test scores, test
-datasets, promotion decision), and their errors are recorded as tags without
-changing its status — a failed `score` never costs you a seed source.
+Every session is one parent run (parameters — including the validation
+`protocol`, `holdout` or `cv`, and `enable_pruning`; the step budget and
+pruning schedule are recorded for holdout sessions only — plus the
+search-space definition and fingerprint, estimator identity, validation and
+scorer provenance, data version) with one child run per trial and a
+`trials.jsonl` table. `fit` marks the parent FINISHED; `score` and
+`promote` log to it afterwards (test scores, test datasets, promotion
+decision), and their errors are recorded as tags without changing its
+status — a failed `score` never costs you a seed source. Parents work
+across protocols: a session of either class can seed a warm or greedy
+session of the other.
 
 ## Shared storage
 
@@ -267,9 +303,9 @@ By default, artifacts (the trials table, and the models logged by
 of the machine that calls `fit`. Two URI parameters move them:
 
 ```python
-from hpo_template import HPOSearchCV
+from hpo_template import CVSearch
 
-search = HPOSearchCV(
+search = CVSearch(
     estimator,
     param_distributions,
     artifact_location="/mnt/shared/hpo/artifacts",  # MLflow artifacts
@@ -293,7 +329,7 @@ to store artifacts elsewhere, use a new `experiment_name`.
 or any S3-compatible service:
 
 ```python
-search = HPOSearchCV(
+search = CVSearch(
     estimator,
     param_distributions,
     artifact_location="s3://mlflow/hpo",        # MLflow artifacts
@@ -321,8 +357,8 @@ package:
 from hpo_template.storage import StorageBackend, register_backend
 
 register_backend(StorageBackend("gs", client_module="gcsfs", package="gcsfs"))
-search = HPOSearchCV(estimator, param_distributions,
-                     artifact_location="gs://my-bucket/hpo")
+search = CVSearch(estimator, param_distributions,
+                  artifact_location="gs://my-bucket/hpo")
 ```
 
 Registering a scheme that is already built in (e.g. `s3`) replaces the
@@ -352,9 +388,9 @@ them:
 On one machine, nothing else is needed:
 
 ```python
-from hpo_template import HPOSearchCV
+from hpo_template import CVSearch
 
-search = HPOSearchCV(
+search = CVSearch(
     estimator,
     param_distributions,
     max_concurrent_trials=2,          # at most 2 trials at once
@@ -599,6 +635,12 @@ replacing a newer champion, but two promotions can still both pass it in
 the few milliseconds before the alias update.
 
 ## Migrating from the CLI template
+
+**From `HPOSearchCV`** (removed, with no alias): a single validation split
+with pruning maps to `HoldoutSearch` (`cv=PredefinedSplit(...)` becomes
+`validation=PredefinedSplit(...)`; `enable_pruning=True` is now the
+default); multi-fold cross-validation with `enable_pruning=False` maps to
+`CVSearch` (`cv=` unchanged).
 
 The `hpo` CLI, `user_config.py`, `UserConfig`/`SessionSettings`, the
 loader/hook/`SplitConfig` pipeline and the `Param` search space are removed;

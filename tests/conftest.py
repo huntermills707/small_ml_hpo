@@ -110,20 +110,28 @@ def in_process_tuning():
     For tests of what happens around tuning (registry state machine,
     delegation, scoring, seeding), not of the search itself. No child
     runs are recorded.
+
+    A pruning session's fake trial also reports ``steps``/``best_step``
+    (full budget, best halfway), so stepwise refits and the champion
+    training-length probe run in process.
     """
     sessions = []
 
-    def run_tuning(*, folds, **_):
+    def run_tuning(*, folds, enable_pruning=False, max_iter=None, **_):
         from hpo_template import tuning
 
         recorder = tuning.TrialRecorder()  # the real record format
         trial = SimpleNamespace(trial_id=f"fake{len(sessions):04d}",
                                 config=good_config())
         recorder.on_trial_start(0, [], trial)
-        recorder.on_trial_result(0, [], trial, {
+        result = {
             "score": -1.0, "split_scores": [-1.0] * len(folds),
             "outcome": "completed",
-        })
+        }
+        if enable_pruning:
+            result["steps"] = max_iter
+            result["best_step"] = max(1, max_iter // 2)
+        recorder.on_trial_result(0, [], trial, result)
         sessions.append(trial)
         return None, recorder
 

@@ -1,10 +1,10 @@
-"""Demo configuration: Bike Sharing snapshots on the HPOSearchCV API.
+"""Demo configuration: Bike Sharing snapshots on the HoldoutSearch API.
 
 The demo mirrors what a user would write: load a snapshot, split it with the
 temporal split helper (one-month test window), mark the month before as the
-single validation split (a ``PredefinedSplit``, so pruning applies), and run
-``HPOSearchCV`` sessions over a ``StepwisePipeline`` ending in LightGBM with
-negated RMSE as the scorer.
+single validation split (a ``PredefinedSplit`` passed as ``validation=``, so
+pruning applies), and run ``HoldoutSearch`` sessions over a
+``StepwisePipeline`` ending in LightGBM with negated RMSE as the scorer.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from optuna.distributions import FloatDistribution, IntDistribution
 from sklearn.model_selection import PredefinedSplit
 from sklearn.preprocessing import StandardScaler
 
-from hpo_template import HPOSearchCV, StepwisePipeline, temporal_split
+from hpo_template import HoldoutSearch, StepwisePipeline, temporal_split
 from demo import bike_snapshots as bikes
 
 time_col = "month_index"
@@ -75,7 +75,7 @@ class SessionData:
     y_fit: object
     X_test: object
     y_test: object
-    cv: PredefinedSplit
+    validation: PredefinedSplit
 
 
 def load_session_data(
@@ -86,7 +86,7 @@ def load_session_data(
     """Snapshot ``k`` split into fit rows (with a validation month) and test.
 
     The most recent month is the test set; the month before it is the single
-    validation split, so ``enable_pruning=True`` applies. The optional
+    validation split, so pruning (on by default) applies. The optional
     sliding window keeps only the most recent months before splitting.
     """
     snap = bikes.load_snapshot(k, data_home)
@@ -101,7 +101,7 @@ def load_session_data(
         y_fit=earlier[target_col].reset_index(drop=True),
         X_test=recent[features].reset_index(drop=True),
         y_test=recent[target_col].reset_index(drop=True),
-        cv=PredefinedSplit(fold),
+        validation=PredefinedSplit(fold),
     )
 
 
@@ -123,20 +123,19 @@ def make_search(
     model: str | None = None,
     max_concurrent_trials: int | None = None,
     cpus_per_trial: int | None = None,
-) -> tuple[HPOSearchCV, SessionData]:
+) -> tuple[HoldoutSearch, SessionData]:
     data = load_session_data(k, data_home, sliding_window_months)
     concurrency: dict = {}
     if max_concurrent_trials is not None:
         concurrency["max_concurrent_trials"] = max_concurrent_trials
     if cpus_per_trial is not None:
         concurrency["resources_per_trial"] = {"cpu": cpus_per_trial}
-    search = HPOSearchCV(
+    search = HoldoutSearch(
         make_estimator(),
         dict(param_distributions),
-        cv=data.cv,
+        validation=data.validation,
         scoring=scoring,
         n_trials=n_trials,
-        enable_pruning=True,
         max_iter=step_budget,
         grace_period=min(grace_period, step_budget),
         reduction_factor=reduction_factor,

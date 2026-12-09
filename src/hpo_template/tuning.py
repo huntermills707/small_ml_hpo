@@ -43,6 +43,21 @@ DEFAULT_REDUCTION_FACTOR = 3
 DEFAULT_MAX_CONCURRENT = 4
 
 
+@dataclass(frozen=True)
+class PruningSettings:
+    """The holdout search's resolved ASHA settings for one session.
+
+    Resolved once at ``fit`` and stored on the fitted search, so nothing
+    after resolution reads the constructor parameters (a later
+    ``set_params`` cannot change what the session recorded or promoted).
+    """
+
+    enabled: bool
+    max_iter: int
+    grace_period: int
+    reduction_factor: int
+
+
 @dataclass
 class TrialRecord:
     """Driver-side record of one trial: config plus every reported result."""
@@ -100,7 +115,7 @@ class TrialRecord:
                 return float(result[metric_name])
         return None
 
-    def outcome(self, max_iter: int) -> str:
+    def outcome(self, max_iter: int | None) -> str:
         """completed / pruned / failed, classified from the recorded stream.
 
         A landed final report carries an explicit outcome; otherwise an
@@ -109,6 +124,12 @@ class TrialRecord:
         the torn-down session — see trainable.py). A stepwise trial whose
         best step never advanced past 0 never produced a usable score, so
         it is failed however far it ran.
+
+        ``max_iter`` is None for sessions without a step budget in effect
+        (cross-validation, or pruning disabled): every such trial lands an
+        explicit outcome or an error, so one that did neither was cut off
+        before its final report (e.g. an interrupted run returning partial
+        results) and is failed rather than compared against a budget.
         """
         for result in reversed(self.results):
             if result.get("outcome") in (
@@ -120,6 +141,8 @@ class TrialRecord:
         if self.best_step == 0 and any(
             "best_step" in r for r in self.results
         ):
+            return OUTCOME_FAILED
+        if max_iter is None:
             return OUTCOME_FAILED
         steps = self.steps
         return (
@@ -241,14 +264,18 @@ def build_searcher(
 def build_scheduler(
     mode_run: str,
     enable_pruning: bool,
-    max_iter: int,
+    max_iter: int | None,
     grace_period: int = DEFAULT_GRACE_PERIOD,
     reduction_factor: int = DEFAULT_REDUCTION_FACTOR,
 ):
-    """ASHA when pruning is enabled outside greedy; FIFO otherwise."""
+    """ASHA when pruning is enabled outside greedy; FIFO otherwise.
+
+    ``max_iter=None`` (a session without a step budget, i.e. every
+    cross-validation session) always gives FIFO.
+    """
     from ray.tune.schedulers import ASHAScheduler, FIFOScheduler
 
-    if not enable_pruning or mode_run == "greedy":
+    if not enable_pruning or mode_run == "greedy" or max_iter is None:
         return FIFOScheduler()
     return ASHAScheduler(
         time_attr="training_iteration",
@@ -305,7 +332,7 @@ def run_tuning(
     n_startup_trials: int,
     sampler_seed: int,
     enable_pruning: bool,
-    max_iter: int,
+    max_iter: int | None,
     grace_period: int = DEFAULT_GRACE_PERIOD,
     reduction_factor: int = DEFAULT_REDUCTION_FACTOR,
     max_concurrent_trials: int = DEFAULT_MAX_CONCURRENT,
@@ -339,7 +366,8 @@ def run_tuning(
 
     # Always reserve explicitly, so the default is 1 CPU per trial rather
     # than whatever Ray would infer (design D2's single-bundle placement).
-    # HPOSearchCV always passes its resolved dict; None is for direct callers.
+    # The search estimator always passes its resolved dict; None is for
+    # direct callers.
     resources = resources_per_trial or {"cpu": 1}
     trainable = tune.with_parameters(
         run_trial,

@@ -1,10 +1,14 @@
-"""HPOSearchCV: the scikit-learn-style search estimator (designs D1/D2).
+"""HoldoutSearch and CVSearch: the scikit-learn-style search estimators.
 
 The public flow reads like scikit-learn: construct with an estimator and
 Optuna distributions, ``fit(X, y)`` to run one session (seed selection, Ray
-Tune + Optuna + ASHA, MLflow parent/child runs, trials table, refit of the
-best config), then ``score``/``promote`` on held-out data and inspect the
-fitted attributes.
+Tune + Optuna, MLflow parent/child runs, trials table, refit of the best
+config), then ``score``/``promote`` on held-out data and inspect the fitted
+attributes. The two classes differ only in how trials are validated:
+``HoldoutSearch`` scores every trial on one train/validation split, with
+ASHA pruning on by default; ``CVSearch`` scores the mean over the folds of
+``cv``, without pruning. Everything else — sessions and modes, parents and
+seeds, tracking, scoring, refit, promotion — lives once in ``_BaseSearch``.
 
 ``__init__`` only stores arguments (scikit-learn convention), so
 ``get_params``/``set_params``/``clone`` work; all validation happens in
@@ -13,7 +17,9 @@ fitted attributes.
 
 from __future__ import annotations
 
+import itertools
 import json
+import math
 import numbers
 import os
 import warnings
@@ -25,7 +31,7 @@ from sklearn.metrics import check_scoring
 from sklearn.model_selection import check_cv
 from sklearn.utils import check_random_state
 from sklearn.utils.metaestimators import available_if
-from sklearn.utils.validation import check_is_fitted
+from sklearn.utils.validation import check_consistent_length, check_is_fitted
 
 from hpo_template import cluster, promotion, storage, tracking
 from hpo_template import tuning as tuning_mod
@@ -78,15 +84,38 @@ def _derive_seeds(random_state: Any) -> tuple[int, int]:
 
 
 def _best_estimator_has(attr: str) -> Any:
-    def check(search: "HPOSearchCV") -> bool:
+    def check(search: "_BaseSearch") -> bool:
         search._check_refit()
         return hasattr(search.best_estimator_, attr)
 
     return check
 
 
-class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
-    """A search estimator running fresh/warm/greedy HPO sessions.
+# Shared constructor defaults, as module constants so both search classes
+# use the identical objects (get_params/clone parity, NaN included).
+DEFAULT_N_TRIALS = 10
+DEFAULT_ERROR_SCORE = np.nan
+DEFAULT_MODE = "fresh"
+DEFAULT_PARENTS: tuple = ()
+DEFAULT_N_SEEDS = 1
+DEFAULT_N_STARTUP_TRIALS = 0
+DEFAULT_GAMMA = 0.8
+DEFAULT_POLICY = "defaults"
+DEFAULT_EXPERIMENT_NAME = "hpo_template"
+DEFAULT_PROMOTION_MARGIN = 0.0
+DEFAULT_MAX_CONCURRENT_TRIALS = 4
+# HoldoutSearch-only defaults.
+DEFAULT_VALIDATION = 0.2
+DEFAULT_MAX_ITER = 1000
+
+
+class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
+    """The shared session pipeline of the two search estimators.
+
+    Not instantiable on its own: :class:`HoldoutSearch` and
+    :class:`CVSearch` declare the full constructor signatures and the
+    protocol hooks (``_validate_protocol``, ``_resolve_folds``,
+    ``_pruning``); everything else lives here.
 
     Storage parameters (URIs, validated when ``fit`` is called):
 
@@ -119,76 +148,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
     ``artifact_location`` additionally needs boto3 (the ``s3`` extra).
     """
 
-    def __init__(
-        self,
-        estimator: Any,
-        param_distributions: dict,
-        *,
-        # mirrored from OptunaSearchCV
-        cv: Any = None,
-        scoring: Any = None,
-        n_trials: int = 10,
-        enable_pruning: bool = False,
-        max_iter: int = 1000,
-        refit: bool = True,
-        random_state: Any = None,
-        error_score: Any = np.nan,
-        return_train_score: bool = False,
-        verbose: int = 0,
-        # template
-        mode: str = "fresh",
-        parents: Any = (),
-        n_seeds: int = 1,
-        n_startup_trials: int = 0,
-        gamma: float = 0.8,
-        param_defaults: dict | None = None,
-        policy: str = "defaults",
-        tracking_uri: str | None = None,
-        experiment_name: str = "hpo_template",
-        model_name: str | None = None,
-        promotion_margin: float = 0.0,
-        allow_no_baseline: bool = False,
-        data_label: str | None = None,
-        artifact_location: str | None = None,
-        storage_path: str | None = None,
-        max_concurrent_trials: int = 4,
-        resources_per_trial: dict | None = None,
-        ray_address: str | None = None,
-        grace_period: int = 10,
-        reduction_factor: int = 3,
-    ):
-        self.estimator = estimator
-        self.param_distributions = param_distributions
-        self.cv = cv
-        self.scoring = scoring
-        self.n_trials = n_trials
-        self.enable_pruning = enable_pruning
-        self.max_iter = max_iter
-        self.refit = refit
-        self.random_state = random_state
-        self.error_score = error_score
-        self.return_train_score = return_train_score
-        self.verbose = verbose
-        self.mode = mode
-        self.parents = parents
-        self.n_seeds = n_seeds
-        self.n_startup_trials = n_startup_trials
-        self.gamma = gamma
-        self.param_defaults = param_defaults
-        self.policy = policy
-        self.tracking_uri = tracking_uri
-        self.experiment_name = experiment_name
-        self.model_name = model_name
-        self.promotion_margin = promotion_margin
-        self.allow_no_baseline = allow_no_baseline
-        self.data_label = data_label
-        self.artifact_location = artifact_location
-        self.storage_path = storage_path
-        self.max_concurrent_trials = max_concurrent_trials
-        self.resources_per_trial = resources_per_trial
-        self.ray_address = ray_address
-        self.grace_period = grace_period
-        self.reduction_factor = reduction_factor
+    _protocol: str  # "holdout" or "cv", set by each subclass
 
     @property
     def _estimator_type(self) -> str | None:
@@ -207,11 +167,29 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
             "_best_training_length", "_scorer_description",
             "_promotion_snapshot", "_test_digests", "_score_calls",
             "_last_test_score", "_promoted", "_promotion_outcome",
-            "_promotion_conflict", "_resolved_resources",
+            "_promotion_conflict", "_resolved_resources", "_pruning_settings",
         ):
             self.__dict__.pop(name, None)
 
     # --- validation -----------------------------------------------------------
+
+    def _validate_protocol(self) -> None:
+        """Protocol-specific parameter checks; each subclass implements it."""
+        raise NotImplementedError
+
+    def _resolve_folds(self, X: Any, y: Any, groups: Any) -> tuple[list, str]:
+        """Materialize the validation folds and describe the splitter.
+
+        Returns ``(folds, splitter_description)``. Each subclass implements
+        it; both check the fold count their protocol requires and that no
+        side is empty. Runs before Ray is connected and before anything is
+        recorded.
+        """
+        raise NotImplementedError
+
+    def _pruning(self) -> tuning_mod.PruningSettings | None:
+        """The session's pruning settings, or None without pruning support."""
+        raise NotImplementedError
 
     def _validate_parameters(self) -> None:
         """Reject invalid sessions before anything is recorded."""
@@ -266,20 +244,6 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
                     "search.parent_run_id_ of a fitted search, got "
                     f"{type(entry).__name__}"
                 )
-        if self.grace_period < 1:
-            raise ValueError(
-                f"grace_period must be at least 1, got {self.grace_period}"
-            )
-        if self.grace_period > self.max_iter:
-            raise ValueError(
-                f"grace_period must be at most max_iter ({self.max_iter}), "
-                f"got {self.grace_period}"
-            )
-        if self.reduction_factor < 2:
-            raise ValueError(
-                f"reduction_factor must be at least 2, "
-                f"got {self.reduction_factor}"
-            )
         if self.max_concurrent_trials < 1:
             raise ValueError(
                 f"max_concurrent_trials must be at least 1, "
@@ -357,45 +321,37 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
             resolved["memory"] = memory
         return resolved
 
-    def _validate_pruning(self, cv_: Any, X: Any, y: Any, groups: Any) -> None:
-        if not self.enable_pruning:
-            return
-        supports = getattr(self.estimator, "supports_steps", None)
-        if not (callable(supports) and supports()):
-            final = (
-                self.estimator.steps[-1][1]
-                if hasattr(self.estimator, "steps")
-                else self.estimator
-            )
-            raise ValueError(
-                f"enable_pruning requires a step-wise estimator, but the "
-                f"final estimator '{type(final).__name__}' cannot train step "
-                "by step (use StepwisePipeline with a LightGBM or "
-                "partial_fit final); use enable_pruning=False otherwise"
-            )
-        n_splits = cv_.get_n_splits(X, y, groups)
-        if n_splits != 1:
-            raise ValueError(
-                f"enable_pruning needs a single validation split, but cv "
-                f"yields {n_splits} folds; use enable_pruning=False with "
-                "cross-validation"
-            )
-
     # --- fit ---------------------------------------------------------------------
 
-    def fit(self, X: Any, y: Any = None, groups: Any = None) -> "HPOSearchCV":
+    def fit(self, X: Any, y: Any = None, groups: Any = None) -> "_BaseSearch":
         """Run one session on (X, y); see the class docstring."""
         self._clear_fitted_state()
         # 1. Validate everything before anything is recorded.
         self._validate_parameters()
-        cv_ = check_cv(cv=self.cv, y=y, classifier=is_classifier(self.estimator))
+        self._validate_protocol()
         scorer_ = check_scoring(self.estimator, self.scoring)
         validate_distributions(
             self.estimator, self.param_distributions, self.param_defaults,
             self.mode,
         )
-        self._validate_pruning(cv_, X, y, groups)
+        # Materialize the folds once, on the driver, before Ray starts, so
+        # every trial and the promotion refit use identical folds.
+        folds, cv_description = self._resolve_folds(X, y, groups)
         scorer_description, scorer_complete = tracking.describe_scorer(self.scoring)
+        # The pruning settings are resolved once here; nothing below reads
+        # the constructor parameters again, so a later set_params cannot
+        # desynchronize tuning, tracking, the refit or promotion.
+        pruning = self._pruning()
+        enable_pruning = pruning is not None and pruning.enabled
+        max_iter = pruning.max_iter if pruning is not None else None
+        grace_period = (
+            pruning.grace_period if pruning is not None
+            else tuning_mod.DEFAULT_GRACE_PERIOD
+        )
+        reduction_factor = (
+            pruning.reduction_factor if pruning is not None
+            else tuning_mod.DEFAULT_REDUCTION_FACTOR
+        )
         # Connect to Ray and check the reservation is feasible, after the
         # cheap checks (so a typo fails without starting Ray) and still
         # before anything is recorded (designs D4/D5).
@@ -403,9 +359,6 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
         cluster.check_feasible(self._resolved_resources)
         storage_warning = self._shared_storage_warning()
 
-        # 2. Materialize folds once, on the driver, so every trial and the
-        # promotion refit use identical folds.
-        folds = list(cv_.split(X, y, groups))
         version = data_digest(X, y, groups)
         identity = promotion.estimator_identity(self.estimator)
         space_definition = serialize_distributions(
@@ -435,17 +388,20 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
         )
         resolved_storage_path = tracking.resolve_storage_path(storage_path)
 
-        # 3. Parent run first (design D2); everything below is recorded.
+        # 2. Parent run first (design D2); everything below is recorded.
         info = tracking.ParentRunInfo(
             requested_mode=self.mode,
             n_seeds=self.n_seeds,
             n_startup_trials=self.n_startup_trials,
             n_trials=self.n_trials,
             gamma=self.gamma,
-            enable_pruning=self.enable_pruning,
-            max_iter=self.max_iter,
-            grace_period=self.grace_period,
-            reduction_factor=self.reduction_factor,
+            protocol=self._protocol,
+            enable_pruning=enable_pruning,
+            max_iter=max_iter,
+            grace_period=pruning.grace_period if pruning is not None else None,
+            reduction_factor=(
+                pruning.reduction_factor if pruning is not None else None
+            ),
             parent_ids=list(self.parents),
             space_definition=space_definition,
             space_fingerprint=fingerprint(self.param_distributions,
@@ -453,7 +409,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
             estimator_identity=identity,
             scorer_description=scorer_description,
             scorer_complete=scorer_complete,
-            cv_description=tracking.describe_cv(cv_),
+            cv_description=cv_description,
             cv_folds_digest=tracking.folds_digest(folds),
             n_splits=len(folds),
             refit_random_state=refit_seed,
@@ -478,7 +434,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
                 warnings.warn(storage_warning, UserWarning, stacklevel=2)
                 client.set_tag(parent_id, tracking.WARNING_TAG,
                                storage_warning)
-            # 4. A session whose promotion is bound to fail stops before
+            # 3. A session whose promotion is bound to fail stops before
             # tuning.
             promotion.require_runnable_baseline(
                 client, self.model_name,
@@ -490,14 +446,18 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
                 allow_no_baseline=self.allow_no_baseline,
             )
 
-            # 5. Seeds for warm/greedy.
+            # 4. Seeds for warm/greedy.
             mode_run, fallback_reason, seeds = self._select_seeds(
                 client, parent_id
             )
             tracking.log_mode_resolution(client, parent_id, mode_run,
                                          fallback_reason)
 
-            # 6. Tuning + trials table.
+            # 5. Tuning + trials table. The step budget reaches tuning and
+            # outcome classification only when pruning is active: a
+            # pruning-disabled session runs single fits, whose trials carry
+            # explicit outcomes and must never compare steps.
+            step_budget = max_iter if enable_pruning else None
             run_config = tracking.mlflow_run_config(
                 tracking_uri, self.experiment_name, parent_id,
                 verbose=self.verbose if isinstance(self.verbose, int) else 0,
@@ -512,10 +472,10 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
                 seeds=seeds,
                 n_startup_trials=self.n_startup_trials,
                 sampler_seed=sampler_seed,
-                enable_pruning=self.enable_pruning,
-                max_iter=self.max_iter,
-                grace_period=self.grace_period,
-                reduction_factor=self.reduction_factor,
+                enable_pruning=enable_pruning,
+                max_iter=step_budget,
+                grace_period=grace_period,
+                reduction_factor=reduction_factor,
                 max_concurrent_trials=self.max_concurrent_trials,
                 resources_per_trial=self._resolved_resources,
                 return_train_score=self.return_train_score,
@@ -525,18 +485,18 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
             provenance_by_trial = tracking.match_seed_provenance(recorder, seeds)
             tracking.tag_child_runs(
                 client, parent_id, recorder,
-                max_iter=self.max_iter,
+                max_iter=step_budget,
                 provenance_by_trial=provenance_by_trial,
             )
             rows = tracking.build_trials_rows(
                 recorder,
                 data_version=version,
-                max_iter=self.max_iter,
+                max_iter=step_budget,
                 provenance_by_trial=provenance_by_trial,
             )
             tracking.log_trials_table(client, parent_id, rows)
 
-            # 7. No completed trial means no best config: fail, whether or
+            # 6. No completed trial means no best config: fail, whether or
             # not refit is enabled.
             completed = [r for r in rows if r.outcome == "completed"]
             if not completed:
@@ -555,7 +515,7 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
                     "select a best config"
                 )
 
-            # 8. Refit the best completed config on all of X.
+            # 7. Refit the best completed config on all of X.
             best_pos = max(eligible, key=lambda i: rows[i].metric)
             best_row = rows[best_pos]
             best_estimator = None
@@ -565,12 +525,12 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
                 refit_config.update(
                     promotion.apply_refit_seed(best_estimator, refit_seed)
                 )
-                if self.enable_pruning:
+                if enable_pruning:
                     best_estimator.fit_with_length(X, y, int(best_row.best_step))
                 else:
                     best_estimator.fit(X, y)
 
-            # 9. Prepare every fitted result before completing the parent run.
+            # 8. Prepare every fitted result before completing the parent run.
             cv_results = self._build_cv_results(rows, recorder)
             promotion_snapshot = {
                 "estimator": clone(self.estimator),
@@ -610,9 +570,10 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
         self._fit_data = (X, y, groups, folds)
         self._refit_seed = refit_seed
         self._refit_config = refit_config
-        self._stepwise = self.enable_pruning
+        self._pruning_settings = pruning
+        self._stepwise = enable_pruning
         self._best_training_length = (
-            int(best_row.best_step) if self.enable_pruning else None
+            int(best_row.best_step) if enable_pruning else None
         )
         self._scorer_description = scorer_description
         # Promotion uses the configuration the session was fitted with, so
@@ -939,3 +900,345 @@ class HPOSearchCV(MetaEstimatorMixin, BaseEstimator):
                 f"challenger={fmt(outcome.challenger_test)})"
             )
         print("\n".join(lines))
+
+
+# --- the two search estimators ----------------------------------------------------
+
+
+def _n_rows(X: Any) -> int:
+    return X.shape[0] if hasattr(X, "shape") else len(X)
+
+
+class HoldoutSearch(_BaseSearch):
+    """A search estimator scoring every trial on one train/validation split.
+
+    A fresh/warm/greedy HPO session (see ``_BaseSearch``) whose trials are
+    each scored on a single holdout split, with ASHA pruning on by default:
+    trials train step by step, report their validation score along the way,
+    and poor trials are stopped early.
+
+    ``validation`` accepts a fraction strictly between 0 and 1 (default
+    0.2): the last ``ceil(fraction * n_rows)`` rows, in the order given, are
+    the validation rows — never shuffled or stratified (Keras's
+    ``validation_split`` convention, chosen for temporally ordered data).
+    It also accepts a splitter yielding exactly one split (e.g.
+    ``StratifiedShuffleSplit(n_splits=1)``, ``GroupShuffleSplit(n_splits=1)``
+    for grouped data, or a ``PredefinedSplit`` built from
+    ``temporal_split``) or an iterable holding exactly one train/validation
+    index pair. Integers, booleans and ``None`` are rejected, a fraction
+    combined with ``groups`` is an error, and anything yielding more than
+    one split is an error pointing to :class:`CVSearch`.
+
+    ``enable_pruning`` (default True) requires a step-wise estimator (a
+    ``StepwisePipeline`` whose final estimator trains step by step); with
+    ``enable_pruning=False`` every trial is a single fit and nothing is
+    pruned. ``max_iter`` is the search's step budget — counted in whatever
+    one step is for the final estimator (a boosting round, a
+    ``partial_fit`` pass, an epoch) — not the estimator's own setting. For
+    LightGBM finals, training ends at the estimator's own length (a fixed
+    or searched ``n_estimators``), its configured early stopping, or
+    ``max_iter``, whichever comes first; for ``partial_fit`` finals,
+    training runs exactly ``max_iter`` passes. ``grace_period`` is the
+    number of steps every trial runs before it can be pruned and
+    ``reduction_factor`` the schedule's rung factor. With pruning enabled,
+    a trial's score is the best it reported at any step, and the refit
+    trains for that step's length — so holdout best scores are not
+    directly comparable with cross-validation scores.
+
+    The remaining parameters (scoring, sessions and modes, parents and
+    seeds, tracking, storage, concurrency and clusters) are documented on
+    ``_BaseSearch`` and shared with :class:`CVSearch`.
+    """
+
+    _protocol = "holdout"
+
+    def __init__(
+        self,
+        estimator: Any,
+        param_distributions: dict,
+        *,
+        # mirrored from OptunaSearchCV
+        validation: Any = DEFAULT_VALIDATION,
+        scoring: Any = None,
+        n_trials: int = DEFAULT_N_TRIALS,
+        enable_pruning: bool = True,
+        max_iter: int = DEFAULT_MAX_ITER,
+        refit: bool = True,
+        random_state: Any = None,
+        error_score: Any = DEFAULT_ERROR_SCORE,
+        return_train_score: bool = False,
+        verbose: int = 0,
+        # template
+        mode: str = DEFAULT_MODE,
+        parents: Any = DEFAULT_PARENTS,
+        n_seeds: int = DEFAULT_N_SEEDS,
+        n_startup_trials: int = DEFAULT_N_STARTUP_TRIALS,
+        gamma: float = DEFAULT_GAMMA,
+        param_defaults: dict | None = None,
+        policy: str = DEFAULT_POLICY,
+        tracking_uri: str | None = None,
+        experiment_name: str = DEFAULT_EXPERIMENT_NAME,
+        model_name: str | None = None,
+        promotion_margin: float = DEFAULT_PROMOTION_MARGIN,
+        allow_no_baseline: bool = False,
+        data_label: str | None = None,
+        artifact_location: str | None = None,
+        storage_path: str | None = None,
+        max_concurrent_trials: int = DEFAULT_MAX_CONCURRENT_TRIALS,
+        resources_per_trial: dict | None = None,
+        ray_address: str | None = None,
+        grace_period: int = tuning_mod.DEFAULT_GRACE_PERIOD,
+        reduction_factor: int = tuning_mod.DEFAULT_REDUCTION_FACTOR,
+    ):
+        self.estimator = estimator
+        self.param_distributions = param_distributions
+        self.validation = validation
+        self.scoring = scoring
+        self.n_trials = n_trials
+        self.enable_pruning = enable_pruning
+        self.max_iter = max_iter
+        self.refit = refit
+        self.random_state = random_state
+        self.error_score = error_score
+        self.return_train_score = return_train_score
+        self.verbose = verbose
+        self.mode = mode
+        self.parents = parents
+        self.n_seeds = n_seeds
+        self.n_startup_trials = n_startup_trials
+        self.gamma = gamma
+        self.param_defaults = param_defaults
+        self.policy = policy
+        self.tracking_uri = tracking_uri
+        self.experiment_name = experiment_name
+        self.model_name = model_name
+        self.promotion_margin = promotion_margin
+        self.allow_no_baseline = allow_no_baseline
+        self.data_label = data_label
+        self.artifact_location = artifact_location
+        self.storage_path = storage_path
+        self.max_concurrent_trials = max_concurrent_trials
+        self.resources_per_trial = resources_per_trial
+        self.ray_address = ray_address
+        self.grace_period = grace_period
+        self.reduction_factor = reduction_factor
+
+    def _validate_protocol(self) -> None:
+        # The ASHA settings are validated whether or not pruning is
+        # enabled, matching their unconditional recording.
+        for name in ("max_iter", "grace_period", "reduction_factor"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(
+                value, numbers.Integral
+            ):
+                raise ValueError(
+                    f"{name} must be a whole number, got {value!r}"
+                )
+        if self.max_iter < 1:
+            raise ValueError(
+                f"max_iter must be at least 1, got {self.max_iter}"
+            )
+        if self.grace_period < 1:
+            raise ValueError(
+                f"grace_period must be at least 1, got {self.grace_period}"
+            )
+        if self.grace_period > self.max_iter:
+            raise ValueError(
+                f"grace_period must be at most max_iter ({self.max_iter}), "
+                f"got {self.grace_period}"
+            )
+        if self.reduction_factor < 2:
+            raise ValueError(
+                f"reduction_factor must be at least 2, "
+                f"got {self.reduction_factor}"
+            )
+        if not self.enable_pruning:
+            return
+        supports = getattr(self.estimator, "supports_steps", None)
+        if not (callable(supports) and supports()):
+            final = (
+                self.estimator.steps[-1][1]
+                if hasattr(self.estimator, "steps")
+                else self.estimator
+            )
+            raise ValueError(
+                f"enable_pruning requires a step-wise estimator, but the "
+                f"final estimator '{type(final).__name__}' cannot train step "
+                "by step (use StepwisePipeline with a LightGBM or "
+                "partial_fit final); use enable_pruning=False, or CVSearch "
+                "for cross-validation without pruning"
+            )
+
+    def _resolve_folds(self, X: Any, y: Any, groups: Any) -> tuple[list, str]:
+        validation = self.validation
+        if validation is None or isinstance(
+            validation, (bool, np.bool_, numbers.Integral)
+        ):
+            raise ValueError(
+                f"validation={validation!r} is not a valid holdout "
+                "validation: use a fraction strictly between 0 and 1, a "
+                "splitter yielding exactly one split, or an iterable "
+                "holding exactly one train/validation index pair (for k "
+                "folds, use CVSearch)"
+            )
+        if isinstance(validation, numbers.Real):
+            if not 0.0 < float(validation) < 1.0:
+                raise ValueError(
+                    "a fraction validation must be strictly between 0 "
+                    f"and 1, got {validation!r}"
+                )
+            if groups is not None:
+                raise ValueError(
+                    "a fraction validation ignores groups; pass a "
+                    "group-aware single-split splitter instead, such as "
+                    "GroupShuffleSplit(n_splits=1)"
+                )
+            check_consistent_length(X, y)
+            n = _n_rows(X)
+            # ceil(round(...)) so floating-point error never adds a row:
+            # 0.07 * 400 is 28.000000000000004, but the answer is 28.
+            n_val = math.ceil(round(float(validation) * n, 9))
+            folds = [(np.arange(n - n_val), np.arange(n - n_val, n))]
+            description = f"holdout(fraction={float(validation):.10g})"
+        else:
+            cv_ = check_cv(validation, y=y,
+                           classifier=is_classifier(self.estimator))
+            # Consume at most two splits: a multi-fold splitter (e.g.
+            # LeaveOneOut on a large frame) is rejected without
+            # materializing and holding every fold's index arrays.
+            folds = list(itertools.islice(cv_.split(X, y, groups), 2))
+            description = tracking.describe_cv(validation)
+        if not folds:
+            raise ValueError(
+                "the holdout search needs exactly one validation split, "
+                "but validation yields none"
+            )
+        if len(folds) > 1:
+            raise ValueError(
+                "the holdout search needs exactly one validation split, "
+                "but validation yields several; multi-fold validation "
+                "uses the cross-validation search (CVSearch)"
+            )
+        train_idx, val_idx = folds[0]
+        if len(train_idx) == 0:
+            raise ValueError(
+                "the holdout validation split has an empty training side"
+            )
+        if len(val_idx) == 0:
+            raise ValueError(
+                "the holdout validation split has an empty validation side"
+            )
+        return folds, description
+
+    def _pruning(self) -> tuning_mod.PruningSettings:
+        return tuning_mod.PruningSettings(
+            enabled=self.enable_pruning,
+            max_iter=self.max_iter,
+            grace_period=self.grace_period,
+            reduction_factor=self.reduction_factor,
+        )
+
+
+class CVSearch(_BaseSearch):
+    """A search estimator scoring every trial over the folds of ``cv``.
+
+    A fresh/warm/greedy HPO session (see ``_BaseSearch``) whose trials are
+    each trained once per fold and scored as the mean of the per-fold
+    scores. ``cv`` accepts everything scikit-learn's ``check_cv`` accepts:
+    an integer (``None`` means 5-fold; an integer with a classifier
+    stratifies), a splitter object, or an iterable of train/validation
+    index pairs. ``groups`` passed to ``fit(X, y, groups=...)`` reach
+    group-aware splitters.
+
+    There is no pruning: every trial is a single fit per fold and nothing
+    is stopped early. For step-by-step training with ASHA pruning on a
+    single validation split, use :class:`HoldoutSearch`.
+
+    The remaining parameters (scoring, sessions and modes, parents and
+    seeds, tracking, storage, concurrency and clusters) are documented on
+    ``_BaseSearch`` and shared with :class:`HoldoutSearch`.
+    """
+
+    _protocol = "cv"
+
+    def __init__(
+        self,
+        estimator: Any,
+        param_distributions: dict,
+        *,
+        # mirrored from OptunaSearchCV
+        cv: Any = None,
+        scoring: Any = None,
+        n_trials: int = DEFAULT_N_TRIALS,
+        refit: bool = True,
+        random_state: Any = None,
+        error_score: Any = DEFAULT_ERROR_SCORE,
+        return_train_score: bool = False,
+        verbose: int = 0,
+        # template
+        mode: str = DEFAULT_MODE,
+        parents: Any = DEFAULT_PARENTS,
+        n_seeds: int = DEFAULT_N_SEEDS,
+        n_startup_trials: int = DEFAULT_N_STARTUP_TRIALS,
+        gamma: float = DEFAULT_GAMMA,
+        param_defaults: dict | None = None,
+        policy: str = DEFAULT_POLICY,
+        tracking_uri: str | None = None,
+        experiment_name: str = DEFAULT_EXPERIMENT_NAME,
+        model_name: str | None = None,
+        promotion_margin: float = DEFAULT_PROMOTION_MARGIN,
+        allow_no_baseline: bool = False,
+        data_label: str | None = None,
+        artifact_location: str | None = None,
+        storage_path: str | None = None,
+        max_concurrent_trials: int = DEFAULT_MAX_CONCURRENT_TRIALS,
+        resources_per_trial: dict | None = None,
+        ray_address: str | None = None,
+    ):
+        self.estimator = estimator
+        self.param_distributions = param_distributions
+        self.cv = cv
+        self.scoring = scoring
+        self.n_trials = n_trials
+        self.refit = refit
+        self.random_state = random_state
+        self.error_score = error_score
+        self.return_train_score = return_train_score
+        self.verbose = verbose
+        self.mode = mode
+        self.parents = parents
+        self.n_seeds = n_seeds
+        self.n_startup_trials = n_startup_trials
+        self.gamma = gamma
+        self.param_defaults = param_defaults
+        self.policy = policy
+        self.tracking_uri = tracking_uri
+        self.experiment_name = experiment_name
+        self.model_name = model_name
+        self.promotion_margin = promotion_margin
+        self.allow_no_baseline = allow_no_baseline
+        self.data_label = data_label
+        self.artifact_location = artifact_location
+        self.storage_path = storage_path
+        self.max_concurrent_trials = max_concurrent_trials
+        self.resources_per_trial = resources_per_trial
+        self.ray_address = ray_address
+
+    def _validate_protocol(self) -> None:
+        pass  # no protocol-specific parameters
+
+    def _resolve_folds(self, X: Any, y: Any, groups: Any) -> tuple[list, str]:
+        cv_ = check_cv(cv=self.cv, y=y, classifier=is_classifier(self.estimator))
+        folds = list(cv_.split(X, y, groups))
+        if not folds:
+            raise ValueError("cv yields no folds")
+        for train_idx, val_idx in folds:
+            if len(train_idx) == 0 or len(val_idx) == 0:
+                raise ValueError(
+                    "cv yields a fold with an empty training or "
+                    "validation side"
+                )
+        return folds, tracking.describe_cv(cv_)
+
+    def _pruning(self) -> None:
+        return None
