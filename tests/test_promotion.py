@@ -20,6 +20,7 @@ from tests.test_search import (
     make_clf_data,
     make_data,
     make_estimator,
+    make_holdout_search,
     make_search,
     parent_runs,
 )
@@ -866,3 +867,57 @@ def test_string_version_numbers_from_rest_store_are_not_a_conflict(
                                 promotion.DECISION_RETAINED)
     run = s2._client.get_run(s2.parent_run_id_)
     assert promotion.CONFLICT_TAG not in run.data.tags
+
+
+# --- champion training length from the fitted pruning settings ---------------------
+
+@pytest.mark.usefixtures("in_process_tuning")
+def test_champion_probe_uses_the_fitted_step_budget(tmp_path, monkeypatch):
+    """A champion config untried in this session runs a stepwise probe; the
+    probe's budget is the one recorded at fit, so a set_params(max_iter=...)
+    after fit cannot change it."""
+    X, y = make_data()
+    s1 = make_holdout_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+    s2 = make_holdout_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s2.set_params(max_iter=3)  # after fit: must not affect the probe
+    budgets = []
+    original = StepwisePipeline.fit_steps
+
+    def spy(self, *args, **kwargs):
+        budgets.append(kwargs.get("max_steps"))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(StepwisePipeline, "fit_steps", spy)
+    outcome = s2.promote(X, y)
+    assert budgets == [15]  # the fitted budget, not the set_params value
+    assert outcome.champion_test is not None
+
+
+@pytest.mark.usefixtures("in_process_tuning")
+def test_champion_tried_in_the_session_reuses_its_best_step(
+    tmp_path, monkeypatch
+):
+    """A champion config the session already tried reuses that trial's best
+    step; no probe runs."""
+    X, y = make_data()
+    s1 = make_holdout_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    s1.promote(X, y)
+    s2 = make_holdout_search(tmp_path, **search_kw(tmp_path)).fit(X, y)
+    # Make the session's trial config equal the seeded champion config, so
+    # the tried-config branch is taken (registered configs carry the common
+    # refit seed; the in-process fake trial's config does not).
+    s2._rows[0].config = {
+        **s2._rows[0].config, "model__random_state": s2._refit_seed,
+    }
+
+    def no_probe(self, *args, **kwargs):
+        raise AssertionError("the probe must not run for a tried config")
+
+    monkeypatch.setattr(StepwisePipeline, "fit_steps", no_probe)
+    outcome = s2.promote(X, y)
+    # identical configs and seeds tie, so the champion is retained: this
+    # decision is only reachable through the champion-refit branch
+    assert outcome.decision == promotion.DECISION_RETAINED
+    assert outcome.champion_test is not None
+    assert outcome.training_length == 7  # the fake trial's best step

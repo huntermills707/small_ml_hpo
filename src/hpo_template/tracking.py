@@ -255,6 +255,10 @@ def describe_scorer(scoring: Any) -> tuple[str, bool]:
 
 def describe_cv(cv: Any) -> str:
     """The splitter's class (``module:qualname``), or ``iterable``."""
+    if type(cv).__name__ == "_CVIterableWrapper":
+        # check_cv wraps a plain iterable of index pairs in this private
+        # class; record what the user passed, not sklearn's wrapper.
+        return "iterable"
     if hasattr(cv, "split"):
         return _type_name(cv)
     return "iterable"
@@ -280,10 +284,12 @@ class ParentRunInfo:
     n_startup_trials: int
     n_trials: int
     gamma: float
+    protocol: str  # the session's validation protocol: "holdout" or "cv"
     enable_pruning: bool
-    max_iter: int
-    grace_period: int
-    reduction_factor: int
+    # ASHA settings; None (never recorded) for cross-validation sessions.
+    max_iter: int | None
+    grace_period: int | None
+    reduction_factor: int | None
     parent_ids: list[str]
     space_definition: str  # canonical JSON (serialize_distributions)
     space_fingerprint: str
@@ -334,10 +340,15 @@ def open_parent(client: Any, experiment_id: str, info: ParentRunInfo) -> str:
         client.log_param(run_id, "n_startup_trials", info.n_startup_trials)
         client.log_param(run_id, "n_trials", info.n_trials)
         client.log_param(run_id, "gamma", info.gamma)
+        client.log_param(run_id, "protocol", info.protocol)
         client.log_param(run_id, "enable_pruning", info.enable_pruning)
-        client.log_param(run_id, "max_iter", info.max_iter)
-        client.log_param(run_id, "grace_period", info.grace_period)
-        client.log_param(run_id, "reduction_factor", info.reduction_factor)
+        # ASHA settings are recorded only when the protocol has them
+        # (holdout, whether or not pruning is enabled; never cv).
+        if info.max_iter is not None:
+            client.log_param(run_id, "max_iter", info.max_iter)
+            client.log_param(run_id, "grace_period", info.grace_period)
+            client.log_param(run_id, "reduction_factor",
+                             info.reduction_factor)
         client.log_param(run_id, "scorer", info.scorer_description)
         client.log_param(run_id, "direction", "maximize")
         client.log_param(run_id, "cv", info.cv_description)
@@ -470,7 +481,7 @@ def tag_child_runs(
     parent_run_id: str,
     recorder: Any,
     *,
-    max_iter: int,
+    max_iter: int | None,
     provenance_by_trial: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     """Record each trial's outcome and training length on its child run.
@@ -525,7 +536,7 @@ def build_trials_rows(
     recorder: Any,
     *,
     data_version: str,
-    max_iter: int,
+    max_iter: int | None,
     provenance_by_trial: dict[str, dict[str, Any]] | None = None,
 ) -> list[TrialRow]:
     """One trials-table row per trial, with seed provenance attached.

@@ -15,13 +15,18 @@ from sklearn.base import BaseEstimator, RegressorMixin, clone, is_classifier
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import get_scorer
-from sklearn.model_selection import PredefinedSplit
+from sklearn.model_selection import (
+    GroupShuffleSplit,
+    KFold,
+    PredefinedSplit,
+    ShuffleSplit,
+)
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from hpo_template import tracking
 from hpo_template.seeds import SeedDroppedWarning
-from hpo_template.search import HPOSearchCV, _derive_seeds
+from hpo_template.search import CVSearch, HoldoutSearch, _derive_seeds
 from hpo_template.stepwise import StepwisePipeline
 from tests.conftest import make_tiny_frame
 
@@ -52,10 +57,28 @@ def make_estimator(**model_kw):
 
 
 def make_search(tmp_path, **kw):
+    """A CVSearch on the tiny frame; the shared default test search."""
     params = dict(
         estimator=make_estimator(),
         param_distributions=dict(DISTS),
         cv=3,
+        scoring="neg_root_mean_squared_error",
+        n_trials=1,
+        random_state=0,
+        tracking_uri=f"sqlite:///{tmp_path}/mlflow.db",
+        experiment_name="test_search",
+        max_concurrent_trials=2,
+    )
+    params.update(kw)
+    return CVSearch(**params)
+
+
+def make_holdout_search(tmp_path, **kw):
+    """A pruning HoldoutSearch on the tiny frame (one trailing split)."""
+    params = dict(
+        estimator=make_estimator(),
+        param_distributions=dict(DISTS),
+        validation=0.25,
         scoring="neg_root_mean_squared_error",
         n_trials=1,
         max_iter=15,
@@ -67,7 +90,7 @@ def make_search(tmp_path, **kw):
         max_concurrent_trials=2,
     )
     params.update(kw)
-    return HPOSearchCV(**params)
+    return HoldoutSearch(**params)
 
 
 def parent_runs(search):
@@ -137,23 +160,26 @@ def test_warm_without_parents_rejected(tmp_path):
 
 
 def test_pruning_on_random_forest_rejected_naming_it(tmp_path):
-    search = make_search(
+    search = make_holdout_search(
         tmp_path,
         estimator=Pipeline([("model", RandomForestRegressor(n_estimators=5))]),
         param_distributions={"model__max_depth": IntDistribution(2, 8)},
-        enable_pruning=True,
-        cv=PredefinedSplit(np.array([-1] * 80 + [0] * 20)),
     )
-    with pytest.raises(ValueError, match="RandomForestRegressor"):
+    with pytest.raises(ValueError, match="RandomForestRegressor") as exc:
         search.fit(*make_data())
+    assert "enable_pruning=False" in str(exc.value)
+    assert "CVSearch" in str(exc.value)
 
 
-def test_pruning_with_cv_rejected_with_hint(tmp_path):
-    search = make_search(tmp_path, enable_pruning=True, cv=5)
-    with pytest.raises(ValueError, match="single validation split"):
+def test_pruning_with_multi_fold_validation_rejected_with_hint(tmp_path):
+    """The stepwise-training delta's 5-fold scenario: a holdout search
+    cannot express pruning with multi-fold validation."""
+    search = make_holdout_search(tmp_path, validation=KFold(n_splits=5))
+    with pytest.raises(ValueError, match="exactly one validation split") as exc:
         search.fit(*make_data())
-    with pytest.raises(ValueError, match="enable_pruning=False"):
-        search.fit(*make_data())
+    assert "CVSearch" in str(exc.value)
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
 
 
 def test_search_object_in_parents_rejected_with_hint(tmp_path):
@@ -167,11 +193,23 @@ def test_search_object_in_parents_rejected_with_hint(tmp_path):
 
 def test_reduction_factor_and_grace_period_bounds(tmp_path):
     with pytest.raises(ValueError, match="reduction_factor"):
-        make_search(tmp_path, reduction_factor=1).fit(*make_data())
+        make_holdout_search(tmp_path, reduction_factor=1).fit(*make_data())
     with pytest.raises(ValueError, match="grace_period"):
-        make_search(tmp_path, grace_period=0).fit(*make_data())
+        make_holdout_search(tmp_path, grace_period=0).fit(*make_data())
     with pytest.raises(ValueError, match="grace_period"):
-        make_search(tmp_path, grace_period=99, max_iter=15).fit(*make_data())
+        make_holdout_search(tmp_path, grace_period=99, max_iter=15).fit(
+            *make_data())
+
+
+def test_invalid_schedule_with_pruning_disabled(tmp_path):
+    """The ASHA settings are validated whether or not pruning is enabled,
+    and nothing is recorded."""
+    search = make_holdout_search(tmp_path, enable_pruning=False,
+                                 reduction_factor=1)
+    with pytest.raises(ValueError, match="reduction_factor"):
+        search.fit(*make_data())
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
 
 
 def test_default_outside_bounds_rejected_fresh(tmp_path):
@@ -443,8 +481,8 @@ def test_stepwise_session_refit_uses_best_step(tmp_path):
     n = len(X)
     split = np.full(n, -1)
     split[int(n * 0.75):] = 0
-    s = make_search(tmp_path, enable_pruning=True, n_trials=4, max_iter=15, grace_period=5,
-                    cv=PredefinedSplit(split)).fit(X, y)
+    s = make_holdout_search(tmp_path, n_trials=4, max_iter=15, grace_period=5,
+                            validation=PredefinedSplit(split)).fit(X, y)
     assert s._best_training_length is not None
     assert s.best_estimator_.named_steps["model"].booster_.num_trees() == \
         s._best_training_length
@@ -964,3 +1002,370 @@ def test_relative_storage_path_resolved_before_tuning(tmp_path, monkeypatch):
     p = s._client.get_run(s.parent_run_id_).data.params
     assert p["storage_path"] == str(tmp_path / "ray-results")
     assert list((tmp_path / "ray-results").rglob("params.json"))
+
+
+# --- holdout validation split (search-estimator delta) -----------------------------
+
+def test_trailing_fraction_split():
+    X, y = make_data(n_months=16)  # 400 rows
+    assert len(X) == 400
+    search = make_holdout_search(tmp_path=None, validation=0.25)
+    folds, description = search._resolve_folds(X, y, None)
+    (train_idx, val_idx), = folds
+    assert list(train_idx) == list(range(300))
+    assert list(val_idx) == list(range(300, 400))
+    assert description == "holdout(fraction=0.25)"
+
+
+def test_fraction_without_floating_point_drift():
+    X, y = make_data(n_months=16)
+    search = make_holdout_search(tmp_path=None, validation=0.07)
+    folds, _ = search._resolve_folds(X, y, None)
+    (_, val_idx), = folds
+    assert len(val_idx) == 28  # not 29
+
+
+def test_predefined_validation_split():
+    X, y = make_data()
+    n = len(X)
+    fold = np.full(n, -1)
+    fold[int(n * 0.75):] = 0
+    search = make_holdout_search(tmp_path=None,
+                                 validation=PredefinedSplit(fold))
+    folds, description = search._resolve_folds(X, y, None)
+    (train_idx, val_idx), = folds
+    assert list(train_idx) == list(range(int(n * 0.75)))
+    assert list(val_idx) == list(range(int(n * 0.75), n))
+    assert "PredefinedSplit" in description
+
+
+def test_single_split_shuffle_splitter():
+    X, y = make_data()
+    search = make_holdout_search(
+        tmp_path=None, validation=ShuffleSplit(n_splits=1, random_state=0))
+    folds, description = search._resolve_folds(X, y, None)
+    assert len(folds) == 1
+    assert "ShuffleSplit" in description
+
+
+def test_one_explicit_index_pair():
+    X, y = make_data()
+    n = len(X)
+    pair = (np.arange(0, n - 20), np.arange(n - 20, n))
+    search = make_holdout_search(tmp_path=None, validation=[pair])
+    folds, _ = search._resolve_folds(X, y, None)
+    (train_idx, val_idx), = folds
+    assert list(train_idx) == list(pair[0])
+    assert list(val_idx) == list(pair[1])
+
+
+def test_group_aware_holdout():
+    X, y = make_data()
+    groups = np.repeat(np.arange(len(X) // 5), 5)
+    search = make_holdout_search(
+        tmp_path=None,
+        validation=GroupShuffleSplit(n_splits=1, random_state=0))
+    folds, _ = search._resolve_folds(X, y, groups)
+    (train_idx, val_idx), = folds
+    assert set(groups[train_idx]).isdisjoint(set(groups[val_idx]))
+
+
+@pytest.mark.parametrize("bad", [5, np.int64(5), True, np.bool_(True), None])
+def test_integer_boolean_none_validation_rejected(tmp_path, bad):
+    search = make_holdout_search(tmp_path, validation=bad)
+    with pytest.raises(ValueError, match="not a valid holdout validation"):
+        search.fit(*make_data())
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+def test_two_index_pairs_rejected(tmp_path):
+    X, y = make_data()
+    n = len(X)
+    pairs = [(np.arange(0, n - 40), np.arange(n - 40, n - 20)),
+             (np.arange(0, n - 20), np.arange(n - 20, n))]
+    search = make_holdout_search(tmp_path, validation=pairs)
+    with pytest.raises(ValueError, match="exactly one validation split"):
+        search.fit(X, y)
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+def test_inconsistent_xy_lengths_rejected_on_the_fraction_path(tmp_path):
+    X, y = make_data()
+    search = make_holdout_search(tmp_path, validation=0.2)
+    with pytest.raises(ValueError, match="inconsistent numbers of samples"):
+        search.fit(X, y.iloc[:-3])
+
+
+def test_fraction_out_of_range_rejected(tmp_path):
+    search = make_holdout_search(tmp_path, validation=1.0)
+    with pytest.raises(ValueError, match="strictly between 0 and 1"):
+        search.fit(*make_data())
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+def test_empty_side_rejected(tmp_path):
+    X, y = make_data()
+    search = make_holdout_search(tmp_path, validation=0.5)
+    with pytest.raises(ValueError, match="empty training side"):
+        search.fit(X.iloc[:1], y.iloc[:1])
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+def test_predefined_split_with_no_training_rows_rejected(tmp_path):
+    X, y = make_data()
+    search = make_holdout_search(
+        tmp_path, validation=PredefinedSplit(np.zeros(len(X), dtype=int)))
+    with pytest.raises(ValueError, match="empty training side"):
+        search.fit(X, y)
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+def test_fraction_with_groups_rejected(tmp_path):
+    X, y = make_data()
+    groups = np.repeat(np.arange(len(X) // 5), 5)
+    search = make_holdout_search(tmp_path, validation=0.2)
+    with pytest.raises(ValueError, match="ignores groups") as exc:
+        search.fit(X, y, groups)
+    assert "GroupShuffleSplit" in str(exc.value)
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+# --- holdout results (search-estimator delta) ---------------------------------------
+
+@pytest.mark.usefixtures("in_process_tuning")
+def test_holdout_results_have_one_split_column_and_zero_std(tmp_path):
+    X, y = make_data()
+    s = make_holdout_search(tmp_path).fit(X, y)
+    df = pd.DataFrame(s.cv_results_)
+    assert "split0_test_score" in df.columns
+    assert "split1_test_score" not in df.columns
+    assert (df["std_test_score"] == 0).all()
+
+
+@pytest.mark.usefixtures("in_process_tuning")
+def test_pruning_holdout_fit_refits_at_the_best_step(tmp_path):
+    """The in-process trial reports steps=15/best_step=7: the refit trains
+    for exactly the best step (fit_with_length)."""
+    X, y = make_data()
+    s = make_holdout_search(tmp_path).fit(X, y)
+    assert s._stepwise is True
+    assert s._best_training_length == 7
+    assert s.best_estimator_.named_steps["model"].booster_.num_trees() == 7
+    assert s._pruning_settings.max_iter == 15
+
+
+@pytest.mark.usefixtures("in_process_tuning")
+def test_pruning_holdout_promotes_in_process(tmp_path):
+    X, y = make_data()
+    s = make_holdout_search(tmp_path, model_name="holdout_champion").fit(X, y)
+    outcome = s.promote(X, y)
+    assert outcome.champion_version == 1
+
+
+def test_holdout_clone_round_trip(tmp_path):
+    search = make_holdout_search(tmp_path, validation=0.3, enable_pruning=False,
+                                 max_iter=50, grace_period=7,
+                                 reduction_factor=4)
+    cloned = clone(search)
+    original_params = search.get_params(deep=False)
+    cloned_params = cloned.get_params(deep=False)
+    assert original_params.keys() == cloned_params.keys()
+    for key in original_params:
+        if key == "estimator":
+            continue
+        a, b = cloned_params[key], original_params[key]
+        if key == "error_score" and a != a and b != b:
+            continue  # NaN == NaN for this comparison
+        assert a == b, key
+    assert cloned.validation == 0.3
+    assert cloned.max_iter == 50
+
+
+@pytest.mark.usefixtures("in_process_tuning")
+def test_holdout_with_pruning_disabled_runs_single_fits(tmp_path):
+    X, y = make_data()
+    s = make_holdout_search(tmp_path, enable_pruning=False).fit(X, y)
+    assert s._stepwise is False
+    assert s._best_training_length is None
+    assert s._pruning_settings.enabled is False
+    assert s._pruning_settings.max_iter == 15  # still recorded
+    assert s.cv_results_["training_length"] == [None]
+    assert hasattr(s, "best_estimator_")  # plain refit happened
+
+
+@pytest.mark.usefixtures("in_process_tuning")
+def test_set_params_after_fit_cannot_disable_the_stepwise_refit_path(
+    tmp_path,
+):
+    """The pruning settings are resolved once at fit; later set_params
+    calls change nothing the session recorded or promotes."""
+    X, y = make_data()
+    s = make_holdout_search(tmp_path, model_name="frozen_champion").fit(X, y)
+    assert s._stepwise is True
+    s.set_params(enable_pruning=False, max_iter=2)
+    assert s._stepwise is True
+    assert s._pruning_settings.max_iter == 15
+    outcome = s.promote(X, y)
+    assert outcome.champion_version == 1
+
+
+@pytest.mark.usefixtures("in_process_tuning")
+def test_holdout_splitter_class_recorded_under_the_cv_param(tmp_path):
+    X, y = make_data()
+    n = len(X)
+    fold = np.full(n, -1)
+    fold[int(n * 0.75):] = 0
+    s = make_holdout_search(
+        tmp_path, validation=PredefinedSplit(fold)).fit(X, y)
+    p = s._client.get_run(s.parent_run_id_).data.params
+    assert "PredefinedSplit" in p["cv"]
+    assert p["n_splits"] == "1"
+
+
+# --- CVSearch (search-estimator delta) ----------------------------------------------
+
+def test_cv_search_rejects_pruning_parameters(tmp_path):
+    with pytest.raises(TypeError, match="enable_pruning"):
+        make_search(tmp_path, enable_pruning=True)
+    with pytest.raises(TypeError, match="max_iter"):
+        make_search(tmp_path, max_iter=100)
+    with pytest.raises(TypeError, match="validation"):
+        make_search(tmp_path, validation=0.2)
+
+
+def test_cv_search_group_aware_splitter():
+    from sklearn.model_selection import GroupKFold
+
+    X, y = make_data()
+    groups = np.repeat(np.arange(len(X) // 5), 5)
+    search = make_search(tmp_path=None, cv=GroupKFold(n_splits=3))
+    folds, description = search._resolve_folds(X, y, groups)
+    assert len(folds) == 3
+    assert "GroupKFold" in description
+    for train_idx, val_idx in folds:
+        assert set(groups[train_idx]).isdisjoint(set(groups[val_idx]))
+
+
+@pytest.mark.usefixtures("in_process_tuning")
+def test_cv_search_never_runs_stepwise(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path).fit(X, y)
+    assert s._stepwise is False
+    assert s._best_training_length is None
+    assert s._pruning_settings is None
+
+
+@pytest.mark.usefixtures("in_process_tuning")
+def test_cv_search_refit_false(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, refit=False).fit(X, y)
+    assert s._stepwise is False
+    assert s._best_training_length is None
+    assert not hasattr(s, "best_estimator_")
+
+
+@pytest.mark.usefixtures("in_process_tuning")
+def test_cv_search_promote_refits_with_a_plain_fit(tmp_path, monkeypatch):
+    """Cross-protocol promotion: a CVSearch promoting over a champion
+    registered by a pruned HoldoutSearch refits the champion with one
+    full-length plain fit (no step-wise training in the current session)."""
+    X, y = make_data()
+    champion = make_holdout_search(
+        tmp_path, model_name="cv_champion").fit(X, y)
+    champion.promote(X, y)
+
+    calls = []
+    original = StepwisePipeline.fit_with_length
+
+    def spy(self, *args, **kwargs):
+        calls.append(args)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(StepwisePipeline, "fit_with_length", spy)
+    s = make_search(tmp_path, model_name="cv_champion").fit(X, y)
+    outcome = s.promote(X, y)
+    assert outcome.champion_test is not None  # the champion was refit
+    assert not calls  # ... with a plain fit, never fit_with_length
+
+
+def test_cv_search_iterable_with_an_empty_side_rejected(tmp_path):
+    X, y = make_data()
+    n = len(X)
+    pairs = [(np.array([], dtype=int), np.arange(n - 20, n))]
+    search = make_search(tmp_path, cv=pairs)
+    with pytest.raises(ValueError, match="empty"):
+        search.fit(X, y)
+    client = tracking.make_client(f"sqlite:///{tmp_path}/mlflow.db")
+    assert client.get_experiment_by_name("test_search") is None
+
+
+@pytest.mark.slow
+def test_cv_search_per_fold_mean_with_five_folds(tmp_path):
+    X, y = make_data()
+    s = make_search(tmp_path, cv=5, n_trials=2).fit(X, y)
+    df = pd.DataFrame(s.cv_results_)
+    for j in range(5):
+        assert f"split{j}_test_score" in df.columns
+    np.testing.assert_allclose(
+        df["mean_test_score"],
+        df[[f"split{j}_test_score" for j in range(5)]].mean(axis=1),
+    )
+
+
+@pytest.mark.slow
+def test_cv_search_single_predefined_split_without_pruning(tmp_path):
+    X, y = make_data()
+    n = len(X)
+    fold = np.full(n, -1)
+    fold[int(n * 0.75):] = 0
+    s = make_search(tmp_path, cv=PredefinedSplit(fold), n_trials=2).fit(X, y)
+    assert all(o == "completed" for o in s.cv_results_["outcome"])
+    assert s._stepwise is False
+    run = s._client.get_run(s.parent_run_id_)
+    assert "PredefinedSplit" in run.data.params["cv"]
+    assert run.data.params["n_splits"] == "1"
+
+
+# --- signature parity (design Risks) -------------------------------------------------
+
+def test_search_signatures_parity():
+    import inspect
+
+    holdout = inspect.signature(HoldoutSearch.__init__).parameters
+    cv = inspect.signature(CVSearch.__init__).parameters
+    protocol_only = {"validation", "enable_pruning", "max_iter",
+                     "grace_period", "reduction_factor"}
+    assert set(holdout) - set(cv) == protocol_only
+    assert set(cv) - set(holdout) == {"cv"}
+    for name in set(holdout) & set(cv):
+        if name == "self":
+            continue
+        # identity, so np.nan compares correctly
+        assert holdout[name].default is cv[name].default, name
+
+
+@pytest.mark.parametrize("cls", [HoldoutSearch, CVSearch])
+def test_every_constructor_parameter_is_stored_unchanged(cls):
+    import inspect
+
+    sentinels = {
+        name: object()
+        for name, p in inspect.signature(cls.__init__).parameters.items()
+        if name != "self"
+    }
+    est = cls(*[sentinels.pop(k) for k in ("estimator",
+                                           "param_distributions")],
+              **sentinels)
+    for name, value in sentinels.items():
+        assert getattr(est, name) is value, name
+
+
+def test_hposearchcv_is_gone():
+    with pytest.raises(ImportError):
+        from hpo_template import HPOSearchCV  # noqa: F401

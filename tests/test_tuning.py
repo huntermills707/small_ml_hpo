@@ -261,6 +261,27 @@ def test_error_before_start_creates_one_failed_record():
     assert recorder.records[0].outcome(30) == "failed"
 
 
+def test_outcome_without_a_step_budget():
+    """max_iter=None (cross-validation sessions, or pruning disabled): the
+    step comparison is never reached, so classification works without a
+    budget."""
+    from hpo_template.tuning import TrialRecord
+
+    reported = TrialRecord(trial_id="a", number=0, config={})
+    reported.results.append({"score": -1.0, "outcome": "completed"})
+    assert reported.outcome(None) == "completed"
+
+    # a pre-fit clone/set_params failure: Ray records an error, no report
+    errored = TrialRecord(trial_id="b", number=1, config={}, error=True)
+    assert errored.outcome(None) == "failed"
+
+    # cut off before its final report (e.g. an interrupted run returning
+    # partial results): failed, not compared against a budget
+    cut_off = TrialRecord(trial_id="c", number=2, config={})
+    cut_off.results.append({"score": -1.0})
+    assert cut_off.outcome(None) == "failed"
+
+
 def test_startup_boundary_under_simulated_concurrency():
     """Optuna's stock n_startup_trials counts completions, so at concurrency
     K up to K-1 extra random trials slip in. The startup gate here is

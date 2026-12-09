@@ -107,12 +107,12 @@ def test_sliding_window_applied_before_split(data_home):
     data = demo_config.load_session_data(9, data_home,
                                          sliding_window_months=6)
     # only months 4-9 reach the split: month 9 is test, month 8 validation
-    fold = data.cv.test_fold
+    fold = data.validation.test_fold
     snap = bikes.load_snapshot(9, data_home)
     windowed = snap[snap["month_index"] >= 4]
     assert len(data.X_test) == int((windowed["month_index"] == 9).sum())
     assert int((fold == 0).sum()) == int((windowed["month_index"] == 8).sum())
-    assert data.cv.get_n_splits() == 1
+    assert data.validation.get_n_splits() == 1
 
 
 def test_second_load_works_with_no_network(data_home, monkeypatch):
@@ -132,7 +132,7 @@ def test_demo_split_of_snapshot_six(data_home):
     snap = bikes.load_snapshot(6, data_home)
     data = demo_config.load_session_data(6, data_home)
     assert len(data.X_test) == int((snap["month_index"] == 6).sum())
-    fold = data.cv.test_fold
+    fold = data.validation.test_fold
     assert int((fold == 0).sum()) == int((snap["month_index"] == 5).sum())
     assert int((fold == -1).sum()) == int((snap["month_index"] <= 4).sum())
 
@@ -145,7 +145,7 @@ def test_demo_config_space_defaults_are_valid(data_home):
         demo_config.param_defaults, mode="fresh",
     )
     data = demo_config.load_session_data(6, data_home)
-    assert data.cv.get_n_splits(data.X_fit, data.y_fit) == 1
+    assert data.validation.get_n_splits(data.X_fit, data.y_fit) == 1
     assert set(data.X_fit.columns).isdisjoint({demo_config.time_col})
 
 

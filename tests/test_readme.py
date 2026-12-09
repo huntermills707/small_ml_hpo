@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from hpo_template import HPOSearchCV
+from hpo_template import CVSearch, HoldoutSearch
 
 README = Path(__file__).resolve().parent.parent / "README.md"
 
@@ -42,7 +42,7 @@ def test_readme_python_blocks_compile():
         compile(code, str(README), "exec")
 
 
-def _configured_search(section: str, monkeypatch) -> HPOSearchCV:
+def _configured_search(section: str, monkeypatch) -> CVSearch | HoldoutSearch:
     """Run a section's first python block with ``fit`` doing nothing, so
     the constructor call is checked without running a search."""
     match = re.search(rf"## {section}.*?```python\n(.*?)```",
@@ -54,7 +54,9 @@ def _configured_search(section: str, monkeypatch) -> HPOSearchCV:
         fitted.append((self, X, y))
         return self
 
-    monkeypatch.setattr(HPOSearchCV, "fit", record_fit)
+    # whichever search class the block constructs
+    monkeypatch.setattr(CVSearch, "fit", record_fit)
+    monkeypatch.setattr(HoldoutSearch, "fit", record_fit)
     # distinct sentinels, so swapped or missing fit arguments are caught
     X_train, y_train = object(), object()
     namespace = {"estimator": None, "param_distributions": None,

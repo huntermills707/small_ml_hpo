@@ -11,10 +11,13 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from hpo_template import tracking
-from hpo_template.search import HPOSearchCV
-from hpo_template.stepwise import StepwisePipeline
 from tests.conftest import make_tiny_frame
-from tests.test_search import DISTS, make_data, make_estimator, make_search
+from tests.test_search import (
+    DISTS,
+    make_data,
+    make_holdout_search,
+    make_search,
+)
 
 
 @pytest.fixture()
@@ -42,10 +45,12 @@ def test_parent_run_records_every_field(tmp_path, monkeypatch):
     assert p["n_seeds"] == "1" and p["n_startup_trials"] == "0"
     assert p["n_trials"] == "4"
     assert p["gamma"] == "0.8"
+    assert p["protocol"] == "cv"
     assert p["enable_pruning"] == "False"
-    assert p["max_iter"] == "15"
-    assert p["grace_period"] == "5"
-    assert p["reduction_factor"] == "2"
+    # a CV session records no ASHA settings
+    assert "max_iter" not in p
+    assert "grace_period" not in p
+    assert "reduction_factor" not in p
     assert p["direction"] == "maximize"
     assert json.loads(p["scorer"]) == {
         "kind": "named", "name": "neg_root_mean_squared_error"
@@ -94,14 +99,63 @@ def test_parent_run_status_finished_and_failed(client):
 def _minimal_info() -> "tracking.ParentRunInfo":
     return tracking.ParentRunInfo(
         requested_mode="fresh", n_seeds=1, n_startup_trials=0, n_trials=4,
-        gamma=0.8, enable_pruning=False, max_iter=15, grace_period=5,
-        reduction_factor=2, parent_ids=[],
+        gamma=0.8, protocol="cv", enable_pruning=False, max_iter=None,
+        grace_period=None, reduction_factor=None, parent_ids=[],
         space_definition="{}", space_fingerprint="fp",
         estimator_identity="id", scorer_description="{}",
         scorer_complete=True, cv_description="KFold",
         cv_folds_digest="fd", n_splits=3, refit_random_state=1,
         data_version="v",
     )
+
+
+@pytest.mark.usefixtures("in_process_tuning")
+@pytest.mark.parametrize("n_folds", [3, 5])
+def test_cv_session_records_protocol_without_asha_params(tmp_path, n_folds):
+    """experiment-tracking delta: cross-validation sessions record protocol
+    cv, pruning disabled, and no step budget or pruning schedule."""
+    X, y = make_data()
+    s = make_search(tmp_path, cv=n_folds).fit(X, y)
+    p = s._client.get_run(s.parent_run_id_).data.params
+    assert p["protocol"] == "cv"
+    assert p["enable_pruning"] == "False"
+    assert p["n_splits"] == str(n_folds)
+    assert "max_iter" not in p
+    assert "grace_period" not in p
+    assert "reduction_factor" not in p
+    assert p["cv"].endswith("KFold")  # the shared splitter key
+
+
+@pytest.mark.usefixtures("in_process_tuning")
+def test_holdout_session_records_protocol_and_asha_params(tmp_path):
+    """experiment-tracking delta: a holdout session records protocol
+    holdout, one split, the fraction in the splitter description, and the
+    ASHA settings."""
+    X, y = make_data()
+    s = make_holdout_search(tmp_path, validation=0.2, max_iter=200).fit(X, y)
+    p = s._client.get_run(s.parent_run_id_).data.params
+    assert p["protocol"] == "holdout"
+    assert p["enable_pruning"] == "True"
+    assert p["n_splits"] == "1"
+    assert "0.2" in p["cv"]
+    assert p["cv"].startswith("holdout(fraction=")
+    assert p["max_iter"] == "200"
+    assert p["grace_period"] == "5"
+    assert p["reduction_factor"] == "2"
+
+
+@pytest.mark.usefixtures("in_process_tuning")
+def test_holdout_session_with_pruning_disabled_still_records_asha(tmp_path):
+    """experiment-tracking delta: holdout with pruning disabled records the
+    step budget and pruning schedule anyway."""
+    X, y = make_data()
+    s = make_holdout_search(tmp_path, enable_pruning=False).fit(X, y)
+    p = s._client.get_run(s.parent_run_id_).data.params
+    assert p["protocol"] == "holdout"
+    assert p["enable_pruning"] == "False"
+    assert p["max_iter"] == "15"
+    assert p["grace_period"] == "5"
+    assert p["reduction_factor"] == "2"
 
 
 def test_open_parent_initialization_error_marks_run_failed(client, monkeypatch):
@@ -181,8 +235,8 @@ def test_stepwise_child_runs_record_per_step_history(tmp_path):
     split[int(n * 0.75):] = 0
     from sklearn.model_selection import PredefinedSplit
 
-    s = make_search(tmp_path, enable_pruning=True, n_trials=4, max_iter=12, grace_period=6,
-                    cv=PredefinedSplit(split)).fit(X, y)
+    s = make_holdout_search(tmp_path, n_trials=4, max_iter=12, grace_period=6,
+                            validation=PredefinedSplit(split)).fit(X, y)
     client = s._client
     children = tracking.child_runs(client, s.parent_run_id_)
     completed = [c for c in children
@@ -209,6 +263,73 @@ def test_match_seed_provenance_consumed_once():
     by_trial = tracking.match_seed_provenance(recorder, [seed])
     assert list(by_trial) == ["aaa000"]
     assert by_trial["aaa000"]["source_trial"] == "trial-0007"
+
+
+# --- parents across protocols (experiment-tracking delta) --------------------------
+
+@pytest.mark.slow
+def test_warm_holdout_seeded_from_cv_parent(tmp_path):
+    X, y = make_data()
+    parent = make_search(tmp_path, n_trials=4).fit(X, y)
+    child = make_holdout_search(
+        tmp_path, mode="warm", parents=[parent.parent_run_id_],
+        n_seeds=2, n_startup_trials=1, n_trials=3,
+        max_concurrent_trials=1).fit(X, y)
+    assert child.mode_run_ == "warm"
+    sources = child.cv_results_["seed_source"]
+    assert all(sources[:2]) and not any(sources[2:])
+    parent_configs = {r.trial_id: r.config for r in parent._rows}
+    for provenance, config in zip(sources[:2],
+                                  child.cv_results_["params"][:2]):
+        assert provenance["parent_session_id"] == parent.parent_run_id_
+        assert config == parent_configs[provenance["source_trial"]]
+    run = child._client.get_run(child.parent_run_id_)
+    assert run.data.params["protocol"] == "holdout"
+
+
+@pytest.mark.slow
+def test_warm_cv_seeded_from_pruned_holdout_parent(tmp_path):
+    X, y = make_data()
+    parent = make_holdout_search(
+        tmp_path, n_trials=10, n_startup_trials=6, max_iter=30,
+        grace_period=5, reduction_factor=2,
+        # sequential trials, so ASHA's decisions don't depend on the
+        # order concurrent trials reach each rung
+        max_concurrent_trials=1).fit(X, y)
+    outcomes = [r.outcome for r in parent._rows]
+    assert "pruned" in outcomes  # a genuinely pruned parent session
+    child = make_search(
+        tmp_path, mode="warm", parents=[parent.parent_run_id_],
+        n_seeds=2, n_startup_trials=1, n_trials=3,
+        max_concurrent_trials=1).fit(X, y)
+    assert child.mode_run_ == "warm"
+    sources = child.cv_results_["seed_source"]
+    assert all(sources[:2]) and not any(sources[2:])
+    completed = {r.trial_id: r.config for r in parent._rows
+                 if r.outcome == "completed"}
+    for provenance, config in zip(sources[:2],
+                                  child.cv_results_["params"][:2]):
+        assert provenance["parent_session_id"] == parent.parent_run_id_
+        assert provenance["source_trial"] in completed
+        assert config == completed[provenance["source_trial"]]
+    run = child._client.get_run(child.parent_run_id_)
+    assert run.data.params["protocol"] == "cv"
+
+
+@pytest.mark.slow
+def test_greedy_cv_retrains_holdout_parents_best_configs_unpruned(tmp_path):
+    X, y = make_data()
+    parent = make_holdout_search(tmp_path, n_trials=4).fit(X, y)
+    child = make_search(tmp_path, mode="greedy",
+                        parents=[parent.parent_run_id_],
+                        n_seeds=2).fit(X, y)
+    assert child.mode_run_ == "greedy"
+    assert child.n_trials_ == 2
+    assert all(o == "completed" for o in child.cv_results_["outcome"])
+    parent_configs = {json.dumps(r.config, sort_keys=True)
+                      for r in parent._rows if r.outcome == "completed"}
+    for config in child.cv_results_["params"]:
+        assert json.dumps(config, sort_keys=True) in parent_configs
 
 
 # --- loading parent sessions: rejections ---------------------------------------------

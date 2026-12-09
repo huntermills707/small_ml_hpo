@@ -95,7 +95,7 @@ def run_trial(
     y: Any = None,
     folds: list | None = None,
     scorer: Any = None,
-    max_iter: int = 1000,
+    max_iter: int | None = None,
     stepwise: bool = False,
     return_train_score: bool = False,
     error_score: Any = np.nan,
@@ -112,6 +112,11 @@ def run_trial(
         raise RuntimeError(
             "trainable requires estimator, X, folds and scorer "
             "(use tune.with_parameters)"
+        )
+    if stepwise and max_iter is None:
+        raise RuntimeError(
+            "a stepwise trial requires a step budget (max_iter); None means "
+            "no budget and is only valid for single-fit trials"
         )
     est = clone(estimator).set_params(**config)
     _resolve_trial_thread_settings(est, trial_cpus)

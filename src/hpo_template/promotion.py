@@ -330,12 +330,14 @@ def _champion_training_length(search: Any, config: dict[str, Any]) -> int | None
     X, y, _, folds = search._fit_data
     (train_idx, val_idx) = folds[0]
     # The probe must train with the champion's resolved config, or the
-    # length it selects would belong to a different model.
+    # length it selects would belong to a different model. Its step budget
+    # is the one the session was fitted with, so a later set_params cannot
+    # change it.
     probe = clone(search._promotion_snapshot["estimator"]).set_params(**config)
     result = probe.fit_steps(
         _take(X, train_idx), _take(y, train_idx),
         _take(X, val_idx), _take(y, val_idx),
-        scorer=search.scorer_, max_steps=search.max_iter,
+        scorer=search.scorer_, max_steps=search._pruning_settings.max_iter,
         on_step=lambda *args: None,
     )
     return int(result.best_step)
@@ -367,9 +369,9 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
                    *, test_data_version: str) -> PromotionOutcome:
     """Compare champion and challenger on test data and publish the winner.
 
-    The caller (``HPOSearchCV.promote``) holds the per-model promotion lock,
-    has validated that the search is fitted, names a model and has not been
-    promoted before, and logs the test dataset input.
+    The caller (the fitted search's ``promote``) holds the per-model
+    promotion lock, has validated that the search is fitted, names a model
+    and has not been promoted before, and logs the test dataset input.
     """
     import mlflow
 
