@@ -25,6 +25,31 @@ dependencies = [
 s3 = [
     "boto3>=1.34",
 ]
+# Optional step-wise final estimators; each ships a built-in adapter or a
+# reference recipe and is exercised in CI against the locked versions below.
+xgboost = [
+    "xgboost>=3,<4",
+]
+torch = [
+    "torch",
+    "skorch",
+]
+keras = [
+    "keras>=3",
+    "scikeras",
+]
+
+[tool.uv.sources]
+# The torch extra pulls CPU-only wheels; the index is explicit so core
+# resolution never sees it, and the GPU index swap lives in a later change.
+torch = [
+    { index = "pytorch-cpu" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [dependency-groups]
 dev = [

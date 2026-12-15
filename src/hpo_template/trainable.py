@@ -36,10 +36,42 @@ def _take(data: Any, idx: Any) -> Any:
     return np.asarray(data)[idx]
 
 
+def _thread_snapshot() -> dict[str, int]:
+    """Effective thread counts of every library loaded in the trial
+    (design D7): one entry per native pool (keyed by its internal API
+    name), plus torch when it is imported. Taken immediately before a
+    report, so step reports carry post-training counts."""
+    import sys
+
+    import threadpoolctl
+
+    snapshot: dict[str, int] = {}
+    try:
+        for pool in threadpoolctl.threadpool_info():
+            name = str(pool.get("internal_api") or pool.get("api") or "unknown")
+            threads = int(pool["num_threads"])
+            snapshot[name] = max(snapshot.get(name, 0), threads)
+    except Exception:
+        pass  # a snapshot is advisory; it must never break a report
+    if "torch" in sys.modules:
+        try:
+            snapshot["torch"] = int(sys.modules["torch"].get_num_threads())
+        except Exception:
+            pass  # a snapshot is advisory; it must never break a report
+    return snapshot
+
+
+def _report(payload: dict[str, Any]) -> None:
+    """tune.report with the effective-thread snapshot attached."""
+    payload = dict(payload)
+    payload["threads"] = _thread_snapshot()
+    tune.report(payload)
+
+
 def _report_failure(error_score: Any, extra: dict[str, Any] | None = None) -> None:
     report = {"score": error_score, "outcome": "failed"}
     report.update(extra or {})
-    tune.report(report)
+    _report(report)
 
 
 def _is_lightgbm_estimator(obj: Any) -> bool:
@@ -59,17 +91,36 @@ def _is_lightgbm_estimator(obj: Any) -> bool:
     return hasattr(obj, "_process_n_jobs")
 
 
+def _is_xgboost_estimator(obj: Any) -> bool:
+    """True for XGBoost scikit-learn estimators (including user subclasses).
+
+    ``isinstance`` against ``xgboost.XGBModel`` is the check; XGBoost is
+    optional, so a missing package simply means no XGBoost estimator is
+    present.
+    """
+    try:
+        from xgboost import XGBModel
+    except ImportError:
+        XGBModel = None
+    return XGBModel is not None and isinstance(obj, XGBModel)
+
+
 def _resolve_trial_thread_settings(est: Any, trial_cpus: int) -> None:
-    """Resolve LightGBM's unset ``n_jobs`` to the trial's CPU reservation.
+    """Resolve LightGBM's and XGBoost's unset ``n_jobs`` to the trial's CPU
+    reservation.
 
     LightGBM's scikit-learn API resolves ``n_jobs=None`` to the machine's
     physical cores and passes that as an explicit ``num_threads`` on every
-    fit, overriding both ``OMP_NUM_THREADS`` and ``threadpool_limits`` — a
-    trial that left ``n_jobs`` unset would use the whole node. Resolve the
-    unset value on the trial's clone only: explicit settings always win,
-    non-LightGBM ``n_jobs`` parameters (joblib semantics, where ``None``
-    already means one worker) are left alone, and neither the recorded
-    config nor the driver refits change.
+    fit, overriding both ``OMP_NUM_THREADS`` and ``threadpool_limits`` —
+    a trial that left ``n_jobs`` unset would use the whole node. XGBoost's
+    scikit-learn API does the same with an explicit ``nthread``. Resolve
+    the unset value on the trial's clone only: explicit settings always
+    win, non-library ``n_jobs`` parameters (joblib semantics, where
+    ``None`` already means one worker) are left alone, and neither the
+    recorded config nor the driver refits change. Step-adapter ``n_jobs``
+    resolution (for pipeline finals) lives in each adapter's
+    ``prepare_trial``; this fallback covers estimators that never shipped
+    an adapter, such as single-fit XGBoost sessions.
     """
     overrides = {}
     for name, value in est.get_params(deep=True).items():
@@ -81,7 +132,8 @@ def _resolve_trial_thread_settings(est: Any, trial_cpus: int) -> None:
             owner = owner.get_params(deep=True).get(part)
             if owner is None:
                 break
-        if owner is not None and _is_lightgbm_estimator(owner):
+        if owner is not None and (_is_lightgbm_estimator(owner)
+                                  or _is_xgboost_estimator(owner)):
             overrides[name] = trial_cpus
     if overrides:
         est.set_params(**overrides)
@@ -97,6 +149,7 @@ def run_trial(
     scorer: Any = None,
     max_iter: int | None = None,
     stepwise: bool = False,
+    step_adapter: Any = None,
     return_train_score: bool = False,
     error_score: Any = np.nan,
     trial_cpus: int = 1,
@@ -105,8 +158,18 @@ def run_trial(
 
     Every reported result carries the trial's Ray node ID (design D7); the
     fits run with native thread pools limited to the trial's CPU reservation
-    (design D6), without touching the searched config.
+    (design D6), without touching the searched config. The estimator and
+    the step adapter arrive as cloudpickled bytes (design D7) and are
+    unpickled here, after the standard thread-count environment variables
+    are set to the trial's reservation — so libraries that size their
+    thread pools at import (torch reads ``OMP_NUM_THREADS``) come up
+    inside the reservation. ``step_adapter`` is the adapter the driver
+    resolved at ``fit``; trials never consult a worker-side registry.
     """
+    import os
+
+    import cloudpickle
+
     node_id = ray.get_runtime_context().get_node_id()
     if estimator is None or X is None or folds is None or scorer is None:
         raise RuntimeError(
@@ -118,12 +181,22 @@ def run_trial(
             "a stepwise trial requires a step budget (max_iter); None means "
             "no budget and is only valid for single-fit trials"
         )
-    est = clone(estimator).set_params(**config)
+    # Before the estimator (and thus any heavy library it imports) is
+    # loaded: size the standard native pools to the reservation.
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        os.environ[var] = str(trial_cpus)
+    est = cloudpickle.loads(estimator)
+    step_adapter = (cloudpickle.loads(step_adapter)
+                    if step_adapter is not None else None)
+    est = clone(est).set_params(**config)
     _resolve_trial_thread_settings(est, trial_cpus)
+    if step_adapter is not None:
+        final = est.steps[-1][1] if hasattr(est, "steps") else est
+        step_adapter.prepare_trial(final, {"cpu": trial_cpus})
     with threadpool_limits(limits=trial_cpus):
         if stepwise:
             _run_stepwise(est, X, y, folds[0], scorer, max_iter, error_score,
-                          node_id)
+                          node_id, step_adapter)
         else:
             _run_single_fit(est, X, y, folds, scorer, return_train_score,
                             error_score, node_id)
@@ -161,11 +234,12 @@ def _run_single_fit(est: Any, X: Any, y: Any, folds: list, scorer: Any,
     if return_train_score:
         report["mean_train_score"] = float(np.mean(split_train))
         report["split_train_scores"] = split_train
-    tune.report(report)
+    _report(report)
 
 
 def _run_stepwise(est: Any, X: Any, y: Any, fold: Any, scorer: Any,
-                  max_iter: int, error_score: Any, node_id: str) -> None:
+                  max_iter: int, error_score: Any, node_id: str,
+                  step_adapter: Any = None) -> None:
     train_idx, val_idx = fold
     state: dict[str, Any] = {
         "steps": 0,
@@ -182,14 +256,15 @@ def _run_stepwise(est: Any, X: Any, y: Any, fold: Any, scorer: Any,
         # raising SystemExit inside this very report, and that last record is
         # what the driver keeps as the trial's final score.
         report_score = state["best_score"] if step >= max_iter else score
-        tune.report({"score": report_score, "steps": step,
-                     "best_step": best_step, "node_id": node_id})
+        _report({"score": report_score, "steps": step,
+                 "best_step": best_step, "node_id": node_id})
 
     try:
         result = est.fit_steps(
             _take(X, train_idx), _take(y, train_idx),
             _take(X, val_idx), _take(y, val_idx),
             scorer=scorer, max_steps=max_iter, on_step=on_step,
+            adapter=step_adapter,
         )
     except SystemExit:
         # ASHA stopped this trial inside tune.report; the session is already
@@ -205,7 +280,7 @@ def _run_stepwise(est: Any, X: Any, y: Any, fold: Any, scorer: Any,
             outcome = "completed" if steps >= max_iter else "pruned"
             score = state["best_score"]
         try:
-            tune.report({
+            _report({
                 "score": score,
                 "steps": steps,
                 "best_step": state["best_step"],
@@ -225,7 +300,7 @@ def _run_stepwise(est: Any, X: Any, y: Any, fold: Any, scorer: Any,
     if result.best_step == 0:
         # Every validation score was NaN: no usable result, so the trial is
         # failed rather than completed with sentinel values.
-        tune.report({
+        _report({
             "score": error_score,
             "steps": result.steps,
             "best_step": 0,
@@ -233,7 +308,7 @@ def _run_stepwise(est: Any, X: Any, y: Any, fold: Any, scorer: Any,
             "node_id": node_id,
         })
         return
-    tune.report({
+    _report({
         "score": result.best_score,
         "steps": result.steps,
         "best_step": result.best_step,

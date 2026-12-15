@@ -149,31 +149,172 @@ selection and promotion. `scoring=None` uses the estimator's own `score`.
 
 `HoldoutSearch` prunes poor trials early with ASHA, on by default
 (`enable_pruning=True`). It requires a `StepwisePipeline` whose final
-estimator trains step by step — LightGBM's scikit-learn estimators (one
-step per boosting round) or any estimator with `partial_fit` (one step per
-pass). Enabling pruning on anything else fails at `fit`, naming the final
-estimator and both ways out: `enable_pruning=False` (every trial is then a
-single fit and nothing is pruned) or `CVSearch`. `CVSearch` has no pruning
-parameters at all, so "pruning with multi-fold cross-validation" cannot be
-expressed. A final step such as `CalibratedClassifierCV` is not step-wise
-(a documented limitation): with it, use `enable_pruning=False` or
-`CVSearch`.
+estimator trains step by step. Which estimators train step by step is
+defined by *step adapters* (see the next section): the built-in adapters
+cover LightGBM's scikit-learn estimators and, with the `xgboost` extra,
+XGBoost's (one step per boosting round) — plus any estimator with
+`partial_fit` (one step per pass) — and you can add the step protocol or
+your own adapter. Enabling pruning on
+anything else fails at `fit`, naming the final estimator and both ways
+out: `enable_pruning=False` (every trial is then a single fit and nothing
+is pruned) or `CVSearch`. `CVSearch` has no pruning parameters at all, so
+"pruning with multi-fold cross-validation" cannot be expressed. A final
+step such as `CalibratedClassifierCV` is not step-wise (a documented
+limitation): with it, use `enable_pruning=False` or `CVSearch`.
 
 `max_iter` is the search's step budget — counted in whatever one step is
 for the final estimator (a boosting round, a `partial_fit` pass, an
 epoch) — **not** an estimator setting: the search never changes the final
-estimator's parameters. For LightGBM finals, training ends at the
-estimator's own length (a fixed or searched `n_estimators`), its
-configured early stopping (measured on the scorer value), or `max_iter`,
-whichever comes first. For `partial_fit` finals, each step is one pass and
-training runs exactly `max_iter` passes — the estimator's own iteration
-limits and early stopping do not apply on this path — so set the budget to
-the pass count you want. `grace_period`/`reduction_factor` configure the
-pruning schedule. The step with the best validation score is the trial's
-*training length*: the search's refit and promotion refits train the final
-estimator for exactly that many steps. With pruning enabled, a trial's
-score — and so `best_score_` — is the best it reported at any step, which
-is not directly comparable with `CVSearch` scores.
+estimator's parameters. Training ends at the final estimator's own
+declared length (a fixed or searched `n_estimators`, a protocol
+estimator's declared epochs), its own patience (measured on the scorer
+value), or `max_iter`, whichever comes first; `max_iter` is the pruning
+schedule's ceiling and should be at least the declared length. For
+`partial_fit` finals there is no declared length and no patience: each
+step is one pass and training runs exactly `max_iter` passes — the
+estimator's own iteration limits and early stopping do not apply on this
+path — so set the budget to the pass count you want.
+`grace_period`/`reduction_factor` configure the pruning schedule. The step
+with the best validation score is the trial's *training length*: the
+search's refit and promotion refits train the final estimator for exactly
+that many steps. With pruning enabled, a trial's score — and so
+`best_score_` — is the best it reported at any step, which is not directly
+comparable with `CVSearch` scores.
+
+## Step adapters, the step protocol and the conformance check
+
+Every final estimator becomes step-wise through exactly one *step
+adapter*, matched in a fixed order:
+
+1. adapters you register with
+   `hpo_template.stepwise.register_step_adapter` (most recent first);
+2. the **step protocol** implemented on the estimator itself —
+   `fit_step(X, y)` (required; one step per call, starting from scratch on
+   the first call), plus `get_step_limit()` and `get_step_patience()`
+   (optional; the declared length and patience, used exactly like the
+   boosting libraries' `n_estimators` and early stopping);
+3. the built-in LightGBM adapter and, with the `xgboost` extra
+   (`uv sync --extra xgboost` / `pip install 'hpo-template[xgboost]'`), the
+   XGBoost adapter — one step per boosting round, patience from
+   `early_stopping_rounds`, declared length from `n_estimators`. XGBoost
+   handles labels exactly as it does in a plain fit: labels it rejects
+   (such as strings) fail with XGBoost's own error, and an unset `n_jobs`
+   is resolved to the trial's CPU count on the trial's clone only, like
+   LightGBM's;
+4. the generic `partial_fit` fallback: one step per pass, no patience, no
+   declared length — a trial that is not pruned runs the whole budget.
+
+Anything matching nothing is reported as not step-wise, with an error
+naming the estimator and the ways out. One deliberate rejection: a plain
+`skorch` net has a `partial_fit` that trains `max_epochs` epochs per call,
+so it is not step-wise; the error points to the recipe in
+`recipes/skorch_step.py`, which subclasses `NeuralNet` with the step
+protocol (one epoch per step).
+
+To make a third-party estimator step-wise you cannot modify, subclass
+`LoopStepAdapter` (the common case: you run the loop, implementing only
+`step(final, Xt, y, first, classes)`) or `CallbackStepAdapter` (the
+library runs the loop and you score a view of the model per step, as the
+built-in boosting adapters do), implement `matches`, and register the
+instance:
+
+```python
+from hpo_template.stepwise import LoopStepAdapter, register_step_adapter
+
+class MyAdapter(LoopStepAdapter):
+    name = "my-library"
+    step_method = "train_one_epoch"  # set when one step is one method call
+
+    def matches(self, final):
+        return isinstance(final, MyEstimator)
+
+    def step(self, final, Xt, y, *, first, classes):
+        final.train_one_epoch(Xt, y)
+
+register_step_adapter(MyAdapter())
+```
+
+The registration takes part in matching for every session started after
+it in that process, including that session's trials (the driver resolves
+the adapter once at `fit` and ships it with the trial payload). Because of
+that shipping, **adapter classes must live in importable modules** — an
+adapter defined in a script or notebook cannot reach the workers.
+
+`hpo_template.testing.check_stepwise` verifies any adapter or protocol
+estimator on small data, without Ray or MLflow: step numbering, patience
+stopping at the right step, exact-length refit call counts and prediction
+equivalence, parameters unchanged after stepping, classifier step views,
+and the adapter pickle round-trip. It fails with a message naming the
+violated property:
+
+```python
+from hpo_template.testing import check_stepwise
+
+check_stepwise(my_stepwise_pipeline, X, y)
+```
+
+The generic check never infers how many epochs a library performs inside
+one step call; the neural-net recipes below carry that library-specific
+equivalence test.
+
+## Neural-net recipes (PyTorch and Keras)
+
+PyTorch (via skorch) and Keras (via scikeras) are step-wise through the
+step protocol, not built-in adapters. The project ships two reference
+recipes — `recipes/skorch_step.py` and `recipes/keras_step.py` — that are
+**copyable user code, not part of the installed package**: copy a recipe
+into your project, adapt the model, and own it. Both recipes make the
+wrapper satisfy the protocol with one epoch per step:
+
+- the skorch recipe's `fit_step` runs `partial_fit` with `max_epochs`
+  pinned to 1 for the call (restored afterwards). A *plain* skorch net
+  reaching the generic `partial_fit` fallback would train `max_epochs`
+  epochs per step, so the template rejects it at `fit` with an error
+  pointing to this recipe — subclass it instead.
+- the Keras recipe relies on scikeras's `partial_fit`, which already
+  trains exactly one epoch per call and continues from the current epoch
+  index.
+- both wrappers' own validation split and early stopping are disabled
+  while stepping (`train_split=None`; `fit__validation_split=0`): the
+  template validates every step with the session's scorer on the
+  session's own validation split, so a second, competing validation
+  inside the estimator would only waste rows and disagree with the
+  pruning metric.
+- both expose the declared length (`max_epochs` / `epochs`) and a
+  `step_patience` constructor argument, used exactly like the boosting
+  libraries' `n_estimators` and `early_stopping_rounds`: the search's
+  refit retrains the best config for exactly the best step's number of
+  epochs.
+- run Keras on the torch or JAX backend (`KERAS_BACKEND=torch`): the
+  recipe sets `fit__shuffle=False` (Keras reseeds its per-epoch shuffle on
+  every `fit` call, so with shuffling on, N single-epoch steps are not
+  replay-equal to one N-epoch fit), and TensorFlow's thread pools ignore
+  the trial's thread environment (see "Threads: pitfalls" above).
+
+Both recipes pass the generic `check_stepwise`, and each carries a
+library-specific equivalence test — N protocol steps with a fixed seed
+equal an ordinary fit of the corresponding library estimator configured
+for N epochs — run in CI against the locked dependency versions
+(`uv sync --locked --extra torch --extra keras`). The skorch recipe also
+accepts a `step_seed` so every fresh clone (each trial, each refit)
+replays the same training.
+
+```python
+from recipes.skorch_step import StepNeuralNetRegressor
+
+net = StepNeuralNetRegressor(
+    module=MyModule,
+    max_epochs=50,      # the declared length: one step per epoch
+    step_patience=5,    # patience, measured with the session's scorer
+    step_seed=0,        # reproducible trials and refits
+    lr=0.01,
+)
+pipe = StepwisePipeline([("scale", StandardScaler()), ("model", net)])
+search = HoldoutSearch(pipe, param_distributions, max_iter=50)
+```
+
+The `[torch]` extra installs torch (CPU wheels) + skorch; `[keras]`
+installs keras + scikeras (`uv sync --extra torch --extra keras`).
 
 ## Classification
 
@@ -431,16 +572,36 @@ alive while trial results use local storage, `fit` warns and records the
 warning on the parent run. Without a shared `tracking_uri`, sessions from
 different machines don't see each other's parents and champions.
 
-**Threads and `n_jobs`.** Each trial's native thread pools (OpenMP, BLAS)
-are limited to its reserved CPU count, so concurrent trials don't
-oversubscribe a node. LightGBM's `n_jobs` left unset means "every core" to
-LightGBM itself, so trials resolve an unset `n_jobs` to the trial's CPU
-count — on the trial's internal clone only, so the recorded config and
-`best_estimator_` keep your value, and a thread count you set explicitly
-always wins. Other joblib-style `n_jobs` parameters are yours to size —
-keep them at or below the trial's `cpu`. The refits on the driver (the best
-estimator after `fit`, and the champion/challenger refits in `promote`)
-train one model at a time with no limit, using the whole driver machine.
+**Threads: pitfalls.** Trials never default to all cores. Each trial
+process sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS`
+to its CPU reservation *before* the estimator is loaded, so libraries that
+size their pools at import (torch reads `OMP_NUM_THREADS` for its intra-op
+pool) come up inside the reservation; trial actors are never reused, so no
+trial inherits an earlier trial's already-imported libraries. Each trial's
+native thread pools (OpenMP, BLAS) are additionally limited to the
+reservation for the fit, and every trial reports its effective thread
+counts (per library, plus torch when loaded) on its child run — with a
+warning tag when a count exceeds the reservation. What to watch:
+
+- **Explicit settings always win.** A thread count you set on the
+  estimator (LightGBM's or XGBoost's `n_jobs`, `torch.set_num_threads`)
+  overrides the reservation. Only an *unset* `n_jobs` is resolved to the
+  trial's CPU count — on the trial's internal clone only, so the recorded
+  config and `best_estimator_` keep your value. Other joblib-style `n_jobs`
+  parameters are yours to size — keep them at or below the trial's `cpu`.
+- **TensorFlow ignores the thread environment.** Its runtime spawns
+  thread pools that `OMP_NUM_THREADS` does not constrain, so a Keras model
+  on the TensorFlow backend can overshoot the reservation (the
+  over-reservation warning makes this visible). Prefer the torch or JAX
+  Keras backend when trials share a node.
+- **DataLoader workers count against the reservation.** PyTorch
+  `DataLoader` processes are separate workers, not pool threads: with
+  `num_workers=k` and a 2-CPU trial you are oversubscribing. Keep workers
+  at 0 within trials, or reserve the CPUs the workers need.
+- **Refits on the driver are unlimited.** The best-estimator refit after
+  `fit` and the champion/challenger refits in `promote` train one model at
+  a time with no limit, using the whole driver machine — by design, but
+  worth remembering when the driver also hosts concurrent trials.
 
 ## Running the demo
 
