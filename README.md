@@ -285,6 +285,11 @@ wrapper satisfy the protocol with one epoch per step:
   libraries' `n_estimators` and `early_stopping_rounds`: the search's
   refit retrains the best config for exactly the best step's number of
   epochs.
+- the skorch recipe rejects `ReduceLROnPlateau`: skorch rebuilds the
+  scheduler on every `partial_fit`, so a plateau scheduler's history
+  cannot survive one-epoch steps and a stepped fit would follow a
+  different schedule than a plain fit. Epoch-counted schedulers
+  (`StepLR`, ...) are unaffected.
 - run Keras on the torch or JAX backend (`KERAS_BACKEND=torch`): the
   recipe sets `fit__shuffle=False` (Keras reseeds its per-epoch shuffle on
   every `fit` call, so with shuffling on, N single-epoch steps are not

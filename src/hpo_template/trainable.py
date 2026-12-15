@@ -181,11 +181,12 @@ def run_trial(
             "a stepwise trial requires a step budget (max_iter); None means "
             "no budget and is only valid for single-fit trials"
         )
-    # Before the estimator (and thus any heavy library it imports) is
-    # loaded: size the standard native pools to the reservation.
+    # Before the estimator and scorer (and thus any heavy library they
+    # import) are loaded: size the standard native pools to the reservation.
     for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ[var] = str(trial_cpus)
     est = cloudpickle.loads(estimator)
+    scorer = cloudpickle.loads(scorer)
     step_adapter = (cloudpickle.loads(step_adapter)
                     if step_adapter is not None else None)
     est = clone(est).set_params(**config)

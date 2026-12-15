@@ -583,7 +583,13 @@ class _XGBoostAdapter(CallbackStepAdapter):
 
     def patience(self, final: Any) -> int | None:
         value = final.get_params().get("early_stopping_rounds")
-        return None if value is None else int(value)
+        if value is None:
+            return None
+        value = int(value)
+        # XGBoost itself treats 0 (or any non-positive value) as disabled
+        # ("if early_stopping_rounds:"); a 0 here would otherwise stop the
+        # trial after its first step, as the tracker's since_best >= 0.
+        return value if value > 0 else None
 
     def fit_steps(
         self,

@@ -65,6 +65,48 @@ def _instrument(pipe: StepwisePipeline, method: str, counter: dict,
     return restore
 
 
+_ADDRESS = re.compile(r"0x[0-9a-fA-F]+")
+
+
+def _norm_repr(value: Any) -> str:
+    """repr with memory addresses normalized, so distinct clones of the
+    same object (which have identity-based equality) compare equal."""
+
+    return _ADDRESS.sub("0x?", repr(value))
+
+
+def _values_equal(a: Any, b: Any) -> bool:
+    """Structural comparison of parameter values. NumPy arrays compare
+    element-wise (their repr abbreviates long arrays and can hide a
+    change), containers recurse, and objects without meaningful equality
+    fall back to address-normalized repr."""
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        try:
+            return bool(np.array_equal(np.asarray(a), np.asarray(b),
+                                       equal_nan=True))
+        except Exception:
+            return _norm_repr(a) == _norm_repr(b)
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(
+            _values_equal(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(
+            _values_equal(x, y) for x, y in zip(a, b))
+    if a is b:
+        return True
+    try:
+        eq = a == b
+    except Exception:
+        eq = None
+    if isinstance(eq, np.ndarray):
+        return bool(eq.all())
+    if eq is True or (isinstance(eq, np.bool_) and bool(eq)):
+        return True
+    # Identity-based __eq__ said nothing about value equality: decide by
+    # repr (addresses normalized), as distinct clones must compare equal.
+    return _norm_repr(a) == _norm_repr(b)
+
+
 def check_stepwise(
     estimator: StepwisePipeline,
     X: Any,
@@ -257,9 +299,7 @@ def check_stepwise(
 
     # --- parameters unchanged ------------------------------------------
     params_after = pipe.steps[-1][1].get_params()
-    address = re.compile(r"0x[0-9a-fA-F]+")
-    if address.sub("0x?", repr(params_after)) != \
-            address.sub("0x?", repr(params_before)):
+    if not _values_equal(params_before, params_after):
         raise AssertionError(
             "parameters changed: step-wise training must leave the "
             f"estimator's parameters unchanged; before {params_before!r}, "

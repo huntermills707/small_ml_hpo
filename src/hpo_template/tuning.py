@@ -380,13 +380,14 @@ def run_tuning(
     # The search estimator always passes its resolved dict; None is for
     # direct callers.
     resources = resources_per_trial or {"cpu": 1}
-    # The estimator and the driver-resolved step adapter travel as
-    # cloudpickled bytes (design D7): every trial unpickles them AFTER
+    # The estimator, the driver-resolved step adapter and the scorer travel
+    # as cloudpickled bytes (design D7): every trial unpickles them AFTER
     # setting the thread environment variables, so libraries that size
-    # their pools at import (torch) read the reservation. The bytes are
-    # still shared once through tune.with_parameters; only the per-trial
-    # deserialisation point moves.
+    # their pools at import (torch, possibly pulled in by a custom scorer)
+    # read the reservation. The bytes are still shared once through
+    # tune.with_parameters; only the per-trial deserialisation point moves.
     estimator_payload = cloudpickle.dumps(estimator)
+    scorer_payload = cloudpickle.dumps(scorer)
     adapter_payload = (cloudpickle.dumps(step_adapter)
                        if step_adapter is not None else None)
     trainable = tune.with_parameters(
@@ -395,7 +396,7 @@ def run_tuning(
         X=X,
         y=y,
         folds=folds,
-        scorer=scorer,
+        scorer=scorer_payload,
         max_iter=max_iter,
         stepwise=enable_pruning,
         step_adapter=adapter_payload,

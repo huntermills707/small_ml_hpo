@@ -210,10 +210,13 @@ def test_builtin_adapters_are_singletons_in_fixed_order():
 # --- 2.4 the partial_fit fallback and the skorch guard --------------------------
 
 
-def test_skorch_guard_rejects_plain_neural_net_without_importing(clean_registry):
+def test_skorch_guard_rejects_plain_neural_net_without_importing(
+        clean_registry, monkeypatch):
     """A plain skorch net must be reported as not step-wise, with an error
     naming the multi-epoch partial_fit and the recipe (design D6). The
-    guard reads sys.modules only: skorch is never imported by the check."""
+    guard reads sys.modules only: skorch is never imported by the check.
+    monkeypatch.setitem restores a real skorch entry (the torch extra
+    imports it in other test modules); a plain pop would clobber it."""
     stub = types.ModuleType("skorch")
 
     class NeuralNet(BaseEstimator):
@@ -221,9 +224,9 @@ def test_skorch_guard_rejects_plain_neural_net_without_importing(clean_registry)
             return self
 
     stub.NeuralNet = NeuralNet
-    sys.modules["skorch"] = stub
-    try:
-        net = NeuralNet()
+    net = NeuralNet()
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "skorch", stub)
         assert resolve_step_adapter(net) is None
         message = None
         try:
@@ -237,8 +240,6 @@ def test_skorch_guard_rejects_plain_neural_net_without_importing(clean_registry)
         assert "NeuralNet" in message
         assert "max_epochs epochs per call" in message
         assert "recipes/skorch_step.py" in message
-    finally:
-        sys.modules.pop("skorch", None)
     # once the stub is gone the guard is inert again
     assert resolve_step_adapter(net) is not None
     assert resolve_step_adapter(net).name == "partial_fit"
@@ -505,6 +506,21 @@ def test_instrument_restore_leaves_no_shadow_on_inherited_methods():
     restore()
     assert "fit_step" not in StepChild.__dict__
     assert StepChild().fit_step() == "base"
+
+
+def test_params_comparison_is_structural_for_large_arrays():
+    """NumPy abbreviates long-array reprs; the parameters-unchanged check
+    must compare element-wise or a mid-array change goes undetected."""
+    from hpo_template.testing import _values_equal
+
+    a = np.zeros(2000)
+    changed = a.copy()
+    changed[1000] = 1.0
+    assert not _values_equal(a, changed)
+    assert _values_equal(a, a.copy())
+    assert _values_equal({"w": [a]}, {"w": [a.copy()]})
+    nan_a = np.array([1.0, np.nan])
+    assert _values_equal(nan_a, np.array([1.0, np.nan]))
 
 
 # --- built-in adapter pickleability (design D1 risk) ------------------------------

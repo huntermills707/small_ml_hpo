@@ -273,6 +273,19 @@ def test_check_stepwise_passes_for_xgboost_with_early_stopping():
                    X, y)
 
 
+def test_xgboost_patience_treats_early_stopping_rounds_zero_as_disabled():
+    """XGBoost disables early stopping at 0 ("if early_stopping_rounds:");
+    the adapter must not report 0 as patience, which would stop the trial
+    after its first step."""
+    from hpo_template.stepwise import resolve_step_adapter
+
+    adapter = resolve_step_adapter(XGBRegressor(early_stopping_rounds=0))
+    assert adapter is not None
+    assert adapter.patience(XGBRegressor(early_stopping_rounds=0)) is None
+    assert adapter.patience(XGBRegressor(early_stopping_rounds=20)) == 20
+    assert adapter.patience(XGBRegressor()) is None
+
+
 # --- 4.4 an unset n_jobs follows the reservation through a real session -------------
 
 

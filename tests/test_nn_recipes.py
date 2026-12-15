@@ -118,6 +118,30 @@ def test_skorch_recipe_passes_check_stepwise():
     check_stepwise(pipe, X, y)
 
 
+def test_skorch_recipe_rejects_reduce_lr_on_plateau():
+    """skorch rebuilds the scheduler on every partial_fit, so a plateau
+    scheduler's history cannot survive one-epoch steps; the recipe must
+    reject it instead of silently following a different schedule than a
+    plain fit."""
+    from skorch.callbacks import LRScheduler
+    from torch.optim.lr_scheduler import ReduceLROnPlateau
+
+    X, y = recipe_data()
+    net = make_skorch_net(max_epochs=4, callbacks=[
+        ("lr", LRScheduler(ReduceLROnPlateau)),
+    ])
+    with pytest.raises(ValueError, match="ReduceLROnPlateau"):
+        net.fit_step(X, y)
+    # an epoch-counted scheduler is fine
+    from torch.optim.lr_scheduler import StepLR
+
+    net = make_skorch_net(max_epochs=4, callbacks=[
+        ("lr", LRScheduler(StepLR, step_size=2)),
+    ])
+    net.fit_step(X, y)
+    assert len(net.history) == 1
+
+
 # --- 6.3 the Keras recipe ------------------------------------------------------------
 
 
