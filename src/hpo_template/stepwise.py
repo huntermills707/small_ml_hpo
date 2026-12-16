@@ -53,12 +53,13 @@ EARLY_STOPPING_KEYS = (
     "n_iter_no_change",
 )
 
-# LightGBM parameter aliases for the boosting-round count. These take
-# precedence over n_estimators, so fit_with_length must clear them for the
-# requested length to control training.
+# LightGBM parameter aliases for the boosting-round count, in its precedence
+# order. These take precedence over n_estimators, so fit_with_length must clear
+# them for the requested length to control training.
 ITER_COUNT_ALIASES = (
-    "num_iterations", "num_iteration", "n_iter", "num_tree", "num_trees",
-    "num_round", "num_rounds", "nrounds", "num_boost_round", "max_iter",
+    "num_iterations", "n_iter", "nrounds", "max_iter", "num_tree",
+    "num_round", "num_trees", "num_rounds", "num_iteration",
+    "num_boost_round",
 )
 
 
@@ -327,18 +328,20 @@ class _XGBStepViewBase(BaseEstimator):
     """
 
     def __init__(self, pre: Pipeline | None, booster: Any, iteration: int,
-                 classes: np.ndarray | None = None):
+                 classes: np.ndarray | None = None, missing: float = np.nan):
         self.pre = pre
         self.booster = booster
         self.iteration = iteration
         self.classes = classes
+        self.missing = missing
 
     def _transform(self, X: Any) -> Any:
         return X if self.pre is None else self.pre.transform(X)
 
-    def _raw(self, X: Any) -> Any:
+    def _raw(self, X: Any, predict_type: str = "value") -> Any:
         return self.booster.inplace_predict(
-            self._transform(X), iteration_range=(0, self.iteration)
+            self._transform(X), iteration_range=(0, self.iteration),
+            missing=self.missing, predict_type=predict_type,
         )
 
 
@@ -349,13 +352,19 @@ class _XGBStepViewRegressor(RegressorMixin, _XGBStepViewBase):
 
 class _XGBStepViewClassifier(ClassifierMixin, _XGBStepViewBase):
     def __init__(self, pre: Pipeline | None, booster: Any, iteration: int,
-                 classes: np.ndarray | None = None):
-        super().__init__(pre, booster, iteration, classes)
+                 classes: np.ndarray | None = None, missing: float = np.nan,
+                 objective: str | None = None):
+        super().__init__(pre, booster, iteration, classes, missing)
         self.classes_ = classes
+        self.objective = objective
 
     def predict_proba(self, X: Any) -> np.ndarray:
-        raw = self._raw(X)
-        raw = np.asarray(raw)
+        predict_type = ("margin" if self.objective == "multi:softmax"
+                        else "value")
+        raw = np.asarray(self._raw(X, predict_type=predict_type))
+        if self.objective == "multi:softmax":
+            exp = np.exp(raw - np.max(raw, axis=1, keepdims=True))
+            return exp / np.sum(exp, axis=1, keepdims=True)
         if self.classes_ is not None and len(self.classes_) == 2:
             # The booster returns the positive-class probability only.
             return np.column_stack((1.0 - raw, raw))
@@ -461,7 +470,12 @@ class _LightGBMAdapter(CallbackStepAdapter):
         return isinstance(final, LGBMModel)
 
     def declared_length(self, final: Any) -> int | None:
-        value = final.get_params().get("n_estimators")
+        params = final.get_params()
+        for key in ITER_COUNT_ALIASES:
+            value = params.get(key)
+            if value is not None:
+                return int(value)
+        value = params.get("n_estimators")
         return None if value is None else int(value)
 
     def patience(self, final: Any) -> int | None:
@@ -608,11 +622,18 @@ class _XGBoostAdapter(CallbackStepAdapter):
         classifier = is_classifier(final)
         classes = np.unique(y) if classifier else None
         pre = pipe._fitted_pre()
+        params = final.get_params()
+        missing = params.get("missing", np.nan)
 
         def view(booster: Any, iteration: int) -> _XGBStepViewBase:
-            cls = (_XGBStepViewClassifier if classifier
-                   else _XGBStepViewRegressor)
-            return cls(pre, booster, iteration, classes)
+            if classifier:
+                return _XGBStepViewClassifier(
+                    pre, booster, iteration, classes, missing=missing,
+                    objective=params.get("objective"),
+                )
+            return _XGBStepViewRegressor(
+                pre, booster, iteration, classes, missing=missing,
+            )
 
         callback = _XGBoostCallback(view, scorer, X_val, y_val, tracker)
 

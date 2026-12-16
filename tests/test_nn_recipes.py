@@ -13,13 +13,9 @@ import pytest
 os.environ.setdefault("KERAS_BACKEND", "torch")
 
 pytest.importorskip("torch")
-pytest.importorskip("skorch")
-pytest.importorskip("keras")
 
 import torch.nn  # noqa: E402
 
-from recipes.keras_step import KerasStepRegressor  # noqa: E402
-from recipes.skorch_step import StepNeuralNetRegressor  # noqa: E402
 from sklearn.preprocessing import StandardScaler  # noqa: E402
 
 from hpo_template import promotion  # noqa: E402
@@ -41,11 +37,12 @@ class TinyModule(torch.nn.Module):
 def make_skorch_net(**kw):
     import torch
 
+    recipe = pytest.importorskip("recipes.skorch_step")
     torch.manual_seed(0)
     params = dict(module=TinyModule, max_epochs=6, lr=0.05, verbose=0,
                   train_split=None, step_seed=0)
     params.update(kw)
-    return StepNeuralNetRegressor(**params)
+    return recipe.StepNeuralNetRegressor(**params)
 
 
 def keras_model():
@@ -58,6 +55,10 @@ def keras_model():
 
 
 def make_keras_net(**kw):
+    pytest.importorskip("keras")
+    pytest.importorskip("scikeras")
+    from recipes.keras_step import KerasStepRegressor
+
     params = dict(model=keras_model, loss="mse", epochs=6, verbose=0,
                   random_state=42)
     params.update(kw)
@@ -123,6 +124,7 @@ def test_skorch_recipe_rejects_reduce_lr_on_plateau():
     scheduler's history cannot survive one-epoch steps; the recipe must
     reject it instead of silently following a different schedule than a
     plain fit."""
+    pytest.importorskip("skorch")
     from skorch.callbacks import LRScheduler
     from torch.optim.lr_scheduler import ReduceLROnPlateau
 
@@ -142,6 +144,29 @@ def test_skorch_recipe_rejects_reduce_lr_on_plateau():
     assert len(net.history) == 1
 
 
+def test_skorch_recipe_checks_routed_scheduler_policy():
+    pytest.importorskip("skorch")
+    from skorch.callbacks import LRScheduler
+    from torch.optim.lr_scheduler import ReduceLROnPlateau, StepLR
+
+    X, y = recipe_data()
+    net = make_skorch_net(
+        max_epochs=4,
+        callbacks=[("lr", LRScheduler(ReduceLROnPlateau, step_size=2))],
+        callbacks__lr__policy=StepLR,
+    )
+    net.fit_step(X, y)
+    assert dict(net.callbacks_)["lr"].policy_ is StepLR
+
+    net = make_skorch_net(
+        max_epochs=4,
+        callbacks=[("lr", LRScheduler(StepLR))],
+        callbacks__lr__policy=ReduceLROnPlateau,
+    )
+    with pytest.raises(ValueError, match="ReduceLROnPlateau"):
+        net.fit_step(X, y)
+
+
 # --- 6.3 the Keras recipe ------------------------------------------------------------
 
 
@@ -155,6 +180,8 @@ def test_keras_recipe_matches_the_protocol_adapter():
 def test_keras_recipe_learning_rate_schedule_equivalence():
     """The S2 test: an epoch-based LR schedule over N single steps equals
     one N-epoch fit (scikeras partial_fit advances the epoch index)."""
+    pytest.importorskip("keras")
+    pytest.importorskip("scikeras")
     import keras
 
     X, y = recipe_data()
@@ -202,12 +229,12 @@ def test_keras_recipe_passes_check_stepwise():
 # --- 6.4 slow holdout sessions --------------------------------------------------------
 
 
-def _session(tmp_path, name, net, **kw):
+def _session(tmp_path, name, net, kind, **kw):
     from optuna.distributions import FloatDistribution, IntDistribution
 
     df = make_tiny_frame(n_months=4, rows_per_month=25)
     X, y = df[["x1", "x2"]], df["y"]
-    if isinstance(net, StepNeuralNetRegressor):
+    if kind == "skorch":
         space = {"model__lr": FloatDistribution(0.01, 0.2, log=True)}
     else:
         space = {"model__batch_size": IntDistribution(16, 64)}
@@ -248,8 +275,10 @@ def _check_session(search, X, y):
 
 @pytest.mark.slow
 def test_skorch_recipe_holdout_session_prunes_and_promotes(tmp_path):
-    search, X, y = _session(tmp_path, "skorch", make_skorch_net(max_epochs=12,
-                                                                step_patience=4))
+    search, X, y = _session(
+        tmp_path, "skorch",
+        make_skorch_net(max_epochs=12, step_patience=4), kind="skorch",
+    )
     search.fit(X, y)
     _check_session(search, X, y)
     net = search.best_estimator_.named_steps["model"]
@@ -258,8 +287,10 @@ def test_skorch_recipe_holdout_session_prunes_and_promotes(tmp_path):
 
 @pytest.mark.slow
 def test_keras_recipe_holdout_session_prunes_and_promotes(tmp_path):
-    search, X, y = _session(tmp_path, "keras",
-                            make_keras_net(epochs=12, step_patience=4))
+    search, X, y = _session(
+        tmp_path, "keras", make_keras_net(epochs=12, step_patience=4),
+        kind="keras",
+    )
     search.fit(X, y)
     _check_session(search, X, y)
     net = search.best_estimator_.named_steps["model"]

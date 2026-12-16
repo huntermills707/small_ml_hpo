@@ -192,6 +192,31 @@ def _full_fit_reference(pipe, step, X_tr, y_tr):
     return full
 
 
+@pytest.mark.parametrize("classifier", [False, True])
+def test_xgboost_step_views_preserve_missing_value(monkeypatch, classifier):
+    if classifier:
+        X_tr, X_val, y_tr, y_val = make_clf_data(labels=(0, 1))
+        y_tr, y_val = y_tr.astype(int), y_val.astype(int)
+        pipe = xgb_clf_pipeline(n_estimators=3, missing=-999)
+        scorer = get_scorer("accuracy")
+    else:
+        X_tr, X_val, y_tr, y_val = make_reg_data()
+        pipe = xgb_reg_pipeline(n_estimators=3, missing=-999)
+        scorer = get_scorer("neg_root_mean_squared_error")
+
+    seen = []
+    original = xgb.Booster.inplace_predict
+
+    def spy(self, *args, **kwargs):
+        seen.append(kwargs.get("missing"))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(xgb.Booster, "inplace_predict", spy)
+    pipe.fit_steps(X_tr, y_tr, X_val, y_val, scorer=scorer, max_steps=1,
+                   on_step=lambda *a: None)
+    assert seen == [-999]
+
+
 def test_xgboost_binary_probabilities_at_a_round():
     X_tr, X_val, y_tr, y_val = make_clf_data(labels=(0, 1))
     pipe = xgb_clf_pipeline()
@@ -234,6 +259,23 @@ def test_xgboost_multiclass_probabilities_follow_classes_order():
     assert captured["classes"] == [0, 1, 2]
     full = _full_fit_reference(pipe_numeric, 10, X_tr, y_tr_num)
     np.testing.assert_allclose(proba, full.predict_proba(X_val))
+
+
+def test_xgboost_multi_softmax_probabilities_match_a_full_fit():
+    X_tr, X_val, y_tr, y_val = make_clf_data(labels=(0, 1, 2))
+    pipe = xgb_clf_pipeline(objective="multi:softmax", num_class=3)
+    captured = {}
+
+    def spy(est, X, y):
+        captured["proba"] = est.predict_proba(X)
+        captured["pred"] = est.predict(X)
+        return 0.0
+
+    pipe.fit_steps(X_tr, y_tr, X_val, y_val, scorer=spy, max_steps=10,
+                   on_step=lambda *a: None)
+    full = _full_fit_reference(pipe, 10, X_tr, y_tr)
+    np.testing.assert_allclose(captured["proba"], full.predict_proba(X_val))
+    np.testing.assert_array_equal(captured["pred"], full.predict(X_val))
 
 
 def test_xgboost_string_labels_fail_with_xgboosts_own_error():

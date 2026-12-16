@@ -327,6 +327,19 @@ def test_protocol_refit_matches_stepped_training():
 # --- 2.7 the conformance check ----------------------------------------------------
 
 
+def test_lightgbm_declared_length_honors_iteration_alias_precedence():
+    from lightgbm import LGBMRegressor
+
+    adapter = resolve_step_adapter(LGBMRegressor())
+    assert adapter.declared_length(LGBMRegressor(
+        n_estimators=100, num_iterations=300,
+    )) == 300
+    assert adapter.declared_length(LGBMRegressor(
+        n_estimators=100, num_iteration=300, n_iter=200,
+    )) == 200
+    assert adapter.declared_length(LGBMRegressor(n_estimators=100)) == 100
+
+
 def test_check_stepwise_passes_for_lightgbm_regressor():
     X_tr, X_val, y_tr, y_val = make_reg_data()
     X = np.vstack([X_tr, X_val])

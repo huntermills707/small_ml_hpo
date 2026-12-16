@@ -62,12 +62,12 @@ class StepNeuralNetRegressor(NeuralNetRegressor):
         # The first step starts from scratch; later steps continue the
         # initialized module and optimizer.
         if not getattr(self, "initialized_", False):
-            self._check_step_schedulers()
             if self.step_seed is not None:
                 import torch
 
                 torch.manual_seed(self.step_seed)
             self.initialize()
+        self._check_step_schedulers()
         # partial_fit delegates to fit, which reads self.max_epochs; one
         # epoch per step means temporarily pinning it to 1 (restored after,
         # so get_params and the recorded config are untouched).
@@ -89,8 +89,7 @@ class StepNeuralNetRegressor(NeuralNetRegressor):
         """
         from skorch.callbacks import LRScheduler
 
-        for entry in self.callbacks or []:
-            _, callback = entry if isinstance(entry, tuple) else (None, entry)
+        for _, callback in self.callbacks_:
             if not isinstance(callback, LRScheduler):
                 continue
             policy = callback.policy
