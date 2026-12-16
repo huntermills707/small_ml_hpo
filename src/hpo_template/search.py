@@ -352,12 +352,23 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
             pruning.reduction_factor if pruning is not None
             else tuning_mod.DEFAULT_REDUCTION_FACTOR
         )
+        # Resolve the step adapter once on the driver (design D1): it
+        # ships in the trial payload, so trials use it directly and never
+        # consult a worker-side registry (a registration in this process
+        # applies to this session's trials; the adapter must be picklable,
+        # i.e. defined in an importable module).
+        step_adapter = None
+        resolve = getattr(self.estimator, "resolve_step_adapter", None)
+        if callable(resolve):
+            step_adapter = resolve()
         # Connect to Ray and check the reservation is feasible, after the
         # cheap checks (so a typo fails without starting Ray) and still
         # before anything is recorded (designs D4/D5).
         connected_address = cluster.connect(self.ray_address)
         cluster.check_feasible(self._resolved_resources)
         storage_warning = self._shared_storage_warning()
+        length_warning = self._declared_length_warning(
+            step_adapter) if enable_pruning else None
 
         version = data_digest(X, y, groups)
         identity = promotion.estimator_identity(self.estimator)
@@ -430,10 +441,20 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
         )
         parent_id = tracking.open_parent(client, experiment_id, info)
         try:
-            if storage_warning is not None:
-                warnings.warn(storage_warning, UserWarning, stacklevel=2)
+            if enable_pruning and step_adapter is not None:
+                # The step adapter this session trains through
+                # (experiment-tracking spec); sessions without step-wise
+                # training record no step adapter.
+                client.set_tag(parent_id, tracking.STEP_ADAPTER_TAG,
+                               step_adapter.name)
+            warnings_to_record = [
+                w for w in (storage_warning, length_warning) if w
+            ]
+            for message in warnings_to_record:
+                warnings.warn(message, UserWarning, stacklevel=2)
+            if warnings_to_record:
                 client.set_tag(parent_id, tracking.WARNING_TAG,
-                               storage_warning)
+                               " | ".join(warnings_to_record))
             # 3. A session whose promotion is bound to fail stops before
             # tuning.
             promotion.require_runnable_baseline(
@@ -481,12 +502,14 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
                 return_train_score=self.return_train_score,
                 error_score=self.error_score,
                 run_config=run_config,
+                step_adapter=step_adapter,
             )
             provenance_by_trial = tracking.match_seed_provenance(recorder, seeds)
             tracking.tag_child_runs(
                 client, parent_id, recorder,
                 max_iter=step_budget,
                 provenance_by_trial=provenance_by_trial,
+                trial_cpus=self._resolved_resources["cpu"],
             )
             rows = tracking.build_trials_rows(
                 recorder,
@@ -605,6 +628,47 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
             "storage, which nodes do not share; set storage_path (and "
             "tracking_uri) to a location every node can reach, or ignore "
             "this warning if the path is a shared mount such as NFS"
+        )
+
+    def _declared_length_warning(self, step_adapter: Any) -> str | None:
+        """The fixed-length-above-the-budget warning, or None (design D8).
+
+        Applies when pruning is enabled, the adapter declares a training
+        length, and the exact pipeline parameter controlling it is not
+        searched: membership is checked against the bare length parameter
+        prefixed with the pipeline's final step name (``model__n_estimators``
+        for a final step named ``model``), not a bare or suffix match.
+        Protocol adapters expose no length parameter, so a protocol
+        estimator's declared length is always fixed.
+        """
+        if step_adapter is None:
+            return None
+        final = (
+            self.estimator.steps[-1][1]
+            if hasattr(self.estimator, "steps")
+            else self.estimator
+        )
+        declared = step_adapter.declared_length(final)
+        if declared is None:
+            return None
+        bare = step_adapter.length_param
+        if bare is not None:
+            final_name = (
+                self.estimator.steps[-1][0]
+                if hasattr(self.estimator, "steps") else None
+            )
+            if final_name is not None and \
+                    f"{final_name}__{bare}" in self.param_distributions:
+                return None  # searched: not a fixed length
+        budget = getattr(self, "max_iter", None)
+        if budget is None or declared <= budget:
+            return None
+        return (
+            f"the final estimator's configured training length is "
+            f"{declared} steps but the pruning budget max_iter is "
+            f"{budget}: training stops at {budget} of the {declared} "
+            f"steps; set max_iter to at least the declared length "
+            f"({declared}) or search the length"
         )
 
     def _select_seeds(
@@ -934,16 +998,21 @@ class HoldoutSearch(_BaseSearch):
     ``enable_pruning=False`` every trial is a single fit and nothing is
     pruned. ``max_iter`` is the search's step budget — counted in whatever
     one step is for the final estimator (a boosting round, a
-    ``partial_fit`` pass, an epoch) — not the estimator's own setting. For
-    LightGBM finals, training ends at the estimator's own length (a fixed
-    or searched ``n_estimators``), its configured early stopping, or
-    ``max_iter``, whichever comes first; for ``partial_fit`` finals,
-    training runs exactly ``max_iter`` passes. ``grace_period`` is the
-    number of steps every trial runs before it can be pruned and
-    ``reduction_factor`` the schedule's rung factor. With pruning enabled,
-    a trial's score is the best it reported at any step, and the refit
-    trains for that step's length — so holdout best scores are not
-    directly comparable with cross-validation scores.
+    ``partial_fit`` pass, an epoch) — not the estimator's own setting, and
+    the pruning schedule's ceiling: it should be at least the final
+    estimator's declared training length (``n_estimators``, a protocol
+    estimator's declared epochs), because training — and so pruning —
+    stops at ``max_iter`` either way; ``fit`` warns when a fixed declared
+    length exceeds it (a searched length is not warned about). For
+    LightGBM and XGBoost finals, training also ends at the estimator's own
+    length (a fixed or searched ``n_estimators``) or its configured early
+    stopping (measured on the scorer value), whichever comes first; for
+    ``partial_fit`` finals, training runs exactly ``max_iter`` passes.
+    ``grace_period`` is the number of steps every trial runs before it can
+    be pruned and ``reduction_factor`` the schedule's rung factor. With
+    pruning enabled, a trial's score is the best it reported at any step,
+    and the refit trains for that step's length — so holdout best scores
+    are not directly comparable with cross-validation scores.
 
     The remaining parameters (scoring, sessions and modes, parents and
     seeds, tracking, storage, concurrency and clusters) are documented on
@@ -1061,12 +1130,24 @@ class HoldoutSearch(_BaseSearch):
                 if hasattr(self.estimator, "steps")
                 else self.estimator
             )
+            from hpo_template.stepwise import (
+                _skorch_rejection,
+                not_stepwise_message,
+            )
+
+            skorch_message = _skorch_rejection(final)
+            if skorch_message is not None:
+                raise ValueError(
+                    "enable_pruning requires a step-wise estimator, but "
+                    + skorch_message + "; or use enable_pruning=False"
+                )
             raise ValueError(
-                f"enable_pruning requires a step-wise estimator, but the "
-                f"final estimator '{type(final).__name__}' cannot train step "
-                "by step (use StepwisePipeline with a LightGBM or "
-                "partial_fit final); use enable_pruning=False, or CVSearch "
-                "for cross-validation without pruning"
+                "enable_pruning requires a step-wise estimator, but "
+                + not_stepwise_message(final).replace(
+                    "or fit with enable_pruning=False",
+                    "use enable_pruning=False, or CVSearch for "
+                    "cross-validation without pruning",
+                )
             )
 
     def _resolve_folds(self, X: Any, y: Any, groups: Any) -> tuple[list, str]:

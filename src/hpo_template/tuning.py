@@ -25,6 +25,7 @@ import dataclasses
 from dataclasses import dataclass, field
 from typing import Any
 
+import cloudpickle
 from optuna.distributions import BaseDistribution
 from optuna.samplers import TPESampler
 from ray import tune
@@ -92,6 +93,15 @@ class TrialRecord:
         for result in reversed(self.results):
             if "best_step" in result:
                 return int(result["best_step"])
+        return None
+
+    def latest_snapshot(self) -> dict[str, Any] | None:
+        """The effective-thread snapshot of the last report that carried
+        one (design D7). A pruned step-wise trial's last landed step
+        report carries it, so no post-pruning report is needed."""
+        for result in reversed(self.results):
+            if "threads" in result:
+                return dict(result["threads"])
         return None
 
     @property
@@ -340,6 +350,7 @@ def run_tuning(
     return_train_score: bool = False,
     error_score: Any = None,
     run_config: Any | None = None,
+    step_adapter: Any | None = None,
 ) -> tuple[Any, TrialRecorder]:
     """Build and run the Tuner for one session.
 
@@ -369,15 +380,26 @@ def run_tuning(
     # The search estimator always passes its resolved dict; None is for
     # direct callers.
     resources = resources_per_trial or {"cpu": 1}
+    # The estimator, the driver-resolved step adapter and the scorer travel
+    # as cloudpickled bytes (design D7): every trial unpickles them AFTER
+    # setting the thread environment variables, so libraries that size
+    # their pools at import (torch, possibly pulled in by a custom scorer)
+    # read the reservation. The bytes are still shared once through
+    # tune.with_parameters; only the per-trial deserialisation point moves.
+    estimator_payload = cloudpickle.dumps(estimator)
+    scorer_payload = cloudpickle.dumps(scorer)
+    adapter_payload = (cloudpickle.dumps(step_adapter)
+                       if step_adapter is not None else None)
     trainable = tune.with_parameters(
         run_trial,
-        estimator=estimator,
+        estimator=estimator_payload,
         X=X,
         y=y,
         folds=folds,
-        scorer=scorer,
+        scorer=scorer_payload,
         max_iter=max_iter,
         stepwise=enable_pruning,
+        step_adapter=adapter_payload,
         return_train_score=return_train_score,
         error_score=np.nan if error_score is None else error_score,
         trial_cpus=resources["cpu"],
@@ -413,6 +435,10 @@ def run_tuning(
             num_samples=num_samples,
             metric="score",
             mode="max",
+            # Fresh trial actors (design D7): a trial must never inherit an
+            # already-imported torch or native thread pools sized by an
+            # earlier trial in a reused actor.
+            reuse_actors=False,
         ),
         run_config=run_config,
     )

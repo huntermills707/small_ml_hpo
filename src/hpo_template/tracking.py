@@ -47,6 +47,35 @@ PARENT_ROLE_VALUE = "parent"
 SCORE_ERROR_TAG = "hpo.score_error"
 PROMOTION_ERROR_TAG = "hpo.promotion_error"
 WARNING_TAG = "hpo.warning"
+# The step adapter a step-wise session trained through (experiment-tracking
+# spec); absent on sessions that do not train step by step.
+STEP_ADAPTER_TAG = "hpo.step_adapter"
+# Per-trial effective thread counts (JSON by library) and the over-reservation
+# warning (trial-resources spec).
+THREADS_TAG = "hpo.threads"
+THREAD_WARNING_TAG = "hpo.thread_warning"
+
+
+def thread_tags(snapshot: dict[str, Any],
+                trial_cpus: int | None) -> dict[str, str]:
+    """Child-run tags for one trial's effective-thread snapshot.
+
+    Records the counts under ``hpo.threads``; when any count exceeds the
+    trial's CPU reservation, adds ``hpo.thread_warning`` naming the worst
+    library, its thread count and the reservation. The trial continues
+    either way.
+    """
+    tags = {THREADS_TAG: json.dumps(snapshot, sort_keys=True)}
+    if trial_cpus is not None:
+        over = {name: int(n) for name, n in snapshot.items()
+                if int(n) > trial_cpus}
+        if over:
+            name, count = max(over.items(), key=lambda kv: kv[1])
+            tags[THREAD_WARNING_TAG] = (
+                f"{name} uses {count} threads, exceeding the "
+                f"{trial_cpus}-CPU reservation"
+            )
+    return tags
 
 
 @dataclass
@@ -483,8 +512,10 @@ def tag_child_runs(
     *,
     max_iter: int | None,
     provenance_by_trial: dict[str, dict[str, Any]] | None = None,
+    trial_cpus: int | None = None,
 ) -> None:
-    """Record each trial's outcome and training length on its child run.
+    """Record each trial's outcome, training length and effective threads
+    on its child run.
 
     Seed trials also record their provenance (parent session, source trial,
     percentile, effective score) on the child run, per the
@@ -519,6 +550,10 @@ def tag_child_runs(
         if record.steps is not None:
             client.set_tag(run.info.run_id, "hpo.training_length",
                            str(record.steps))
+        snapshot = record.latest_snapshot()
+        if snapshot:
+            for name, value in thread_tags(snapshot, trial_cpus).items():
+                client.set_tag(run.info.run_id, name, value)
         if provenance_by_trial:
             provenance = provenance_by_trial.get(str(record.trial_id))
             if provenance:
