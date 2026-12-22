@@ -137,7 +137,7 @@ def check_feasible(resources: dict[str, int | float]) -> None:
     cpu = resources.get("cpu", 1)
     memory = resources.get("memory", 0)
     gpu = resources.get("gpu", 0)
-    gpu_request = f" and {gpu:g} GPU(s)" if gpu else ""
+    gpu_request = f" and {gpu} GPU(s)" if gpu else ""
     nodes = alive_nodes()
     if not nodes:
         raise ValueError(
@@ -164,7 +164,7 @@ def check_feasible(resources: dict[str, int | float]) -> None:
     if gpu:
         raise ValueError(
             f"resources_per_trial requests {cpu} CPU(s), {memory} bytes of "
-            f"memory and {gpu:g} GPU(s) per trial, but no alive node has "
+            f"memory and {gpu} GPU(s) per trial, but no alive node has "
             f"them all: the most CPUs on any node is {max_cpu}, the most "
             f"memory is {max_memory} bytes and the most GPUs is "
             f"{max_gpu:g}; lower the request or add a node that can fit one "

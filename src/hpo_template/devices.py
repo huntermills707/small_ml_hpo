@@ -133,17 +133,6 @@ def _nvml_device_count() -> int:
     """GPUs NVML reports, limited by ``CUDA_VISIBLE_DEVICES`` when set."""
     import ctypes
 
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    entries = None
-    if visible is not None:
-        entries = []
-        for entry in visible.split(","):
-            entry = entry.strip()
-            if not entry or entry.startswith("-"):
-                break  # CUDA ignores everything after an invalid entry
-            entries.append(entry)
-        if not entries:
-            return 0
     nvml = ctypes.CDLL("libnvidia-ml.so.1")
     if nvml.nvmlInit_v2() != 0:
         return 0
@@ -153,25 +142,61 @@ def _nvml_device_count() -> int:
             return 0
     finally:
         nvml.nvmlShutdown()
-    return count.value if entries is None else min(count.value, len(entries))
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if mask is None:
+        return count.value
+    visible = 0
+    for entry in (e.strip() for e in mask.split(",")):
+        # CUDA ignores the first invalid entry and everything after it
+        if entry.isdigit():
+            if int(entry) >= count.value:
+                break
+        elif not entry.startswith(("GPU-", "MIG-")):
+            break
+        visible += 1
+    return visible
 
 
-def driver_device() -> str:
-    """``cuda`` when this process sees a CUDA device, else ``cpu``.
+def driver_device(library: str | None = None) -> str:
+    """``cuda`` when this process sees a CUDA device that ``library`` can
+    use, else ``cpu``.
 
+    XGBoost brings its own CUDA support, so NVML answers for it: an
+    installed CPU-only torch says nothing about it. For everything else
     torch answers when it is installed, since a torch-backed estimator can
-    only use what torch itself sees; otherwise NVML does.
+    only use what torch itself sees.
     """
     try:
-        import torch
-    except Exception:  # not installed, or its native libraries do not load
-        torch = None
-    try:
-        count = (torch.cuda.device_count() if torch is not None
-                 else _nvml_device_count())
+        if library == "xgboost":
+            import xgboost
+
+            if not xgboost.build_info().get("USE_CUDA"):
+                return CPU
+            count = _nvml_device_count()
+        else:
+            try:
+                import torch
+            except Exception:  # not installed, or its libraries do not load
+                count = _nvml_device_count()
+            else:
+                count = torch.cuda.device_count()
     except Exception:
         count = 0  # no NVIDIA driver on this machine
     return CUDA if count > 0 else CPU
+
+
+def _placed_on(settings: dict[str, Any], configured: Any) -> str:
+    """The device to record when the driver has a GPU: what the resolved
+    settings chose, else the estimator's own ``device``. An explicit CPU
+    setting wins over the driver's GPU, and an estimator that says nothing
+    had no device resolved."""
+    values = list(settings.values()) or [configured]
+    if any(is_gpu_value(v) for v in values):
+        return CUDA
+    # "cpu", "cpu:0" or a torch.device
+    if any(str(v).split(":")[0] == CPU for v in values):
+        return CPU
+    return CUDA if settings else NONE
 
 
 @dataclass
@@ -196,7 +221,7 @@ def train_on_driver(est: Any, adapter: Any, train: Callable[[], Any],
     final = final_estimator(est)
     if adapter is None or not adapter.resolves_device(final):
         return DriverTraining(train())
-    device = driver_device()
+    device = driver_device(_library(final))
     settings = adapter.resolve_device(final, device == CUDA)
     params = final.get_params(deep=True)
     configured = {name: params.get(name) for name in settings}
@@ -211,8 +236,8 @@ def train_on_driver(est: Any, adapter: Any, train: Callable[[], Any],
                 f"the driver sees no GPU: the {what} trains on CPU instead "
                 f"of the configured {described}"
             )
-    elif _library(final) in _DEVICE_PARAMS and not gpu_settings(final):
-        device = CPU  # an explicit CPU setting wins over the driver's GPU
+    else:
+        device = _placed_on(settings, params.get("device"))
     result = train()
     if settings:
         # fit_with_length may have replaced the final step with a clone

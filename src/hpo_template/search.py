@@ -90,8 +90,9 @@ def _is_gpu_count(amount: Any) -> bool:
     Stricter than Ray, which accepts 1.5 (a model trains on one GPU) and
     rejects fractions finer than 0.0001 only once tuning has started.
     """
-    if isinstance(amount, bool) or not isinstance(amount, (int, float)) \
-            or not math.isfinite(amount):
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+        return False
+    if isinstance(amount, float) and not math.isfinite(amount):
         return False
     if 0 < amount < 1:
         return amount >= 0.0001 and round(amount, 4) == amount

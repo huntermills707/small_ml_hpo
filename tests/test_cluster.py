@@ -383,6 +383,8 @@ def test_check_feasible_gpus_and_cpus_on_different_nodes(monkeypatch):
     assert "no alive node has them all" in str(exc.value)
     assert "most CPUs on any node is 16," in str(exc.value)
     assert "most GPUs is 2;" in str(exc.value)
+    with pytest.raises(ValueError, match="most GPUs is 2;"):
+        cluster.check_feasible({"cpu": 1, "gpu": 10**1000})
     cluster.check_feasible({"cpu": 4, "gpu": 2})
     cluster.check_feasible({"cpu": 4, "gpu": 0.4})
 

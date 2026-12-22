@@ -109,7 +109,7 @@ With `gpu == 0`, the check before anything is recorded scans the configured esti
 The driver runs `_driver_device(search)` for every model it trains: the best-estimator refit at `fit`, the promotion refits, and the training-length probe at `promote()`.
 
 - If the session reserves no GPU, the result is `None`: nothing is resolved and libraries use their defaults, exactly as before this change.
-- Otherwise the result is `cuda` if the driver process sees a CUDA device, else `cpu`. Detection uses `torch.cuda.device_count()` if torch is importable. Otherwise it uses NVML through `ctypes` (`nvmlInit`, `nvmlDeviceGetCount_v2`), and treats a set `CUDA_VISIBLE_DEVICES` as limiting the count (empty means 0). If both fail, the result is `cpu`. XGBoost has no Python device query, so it isn't used for detection.
+- Otherwise the result is `cuda` if the driver process sees a CUDA device, else `cpu`. Detection uses `torch.cuda.device_count()` if torch is importable. Otherwise it uses NVML through `ctypes` (`nvmlInit`, `nvmlDeviceGetCount_v2`), and treats a set `CUDA_VISIBLE_DEVICES` as limiting the count (empty means 0). If both fail, the result is `cpu`. XGBoost is the exception: it brings its own CUDA support, so for an XGBoost final NVML answers directly (when `xgboost.build_info()` reports a CUDA build), and a CPU-only torch in the same environment does not hide the GPU.
 
 The clone gets `adapter.resolve_device(final, gpu=(result == "cuda"))`. When an explicit GPU setting is turned into `cpu`, a warning is emitted and recorded on the parent run.
 
@@ -118,7 +118,7 @@ The clone gets `adapter.resolve_device(final, gpu=(result == "cuda"))`. When an 
 To keep the best estimator's parameters equal to the config, driver training on a resolved device ends with a `finalize_device(fitted_final, configured_params)` step on the adapter:
 
 - **XGBoost:** set the booster to CPU (`get_booster().set_param({"device": "cpu"})`), then restore the configured `device` with `setattr` on the estimator. This avoids `set_params`, which would push the value into the booster again.
-- **Step protocol, including the skorch recipe:** move every torch module the estimator holds (`module_` and `criterion_` for skorch), and its optimizers' state, to CPU, then restore the configured values with `setattr`. After this, `self.device` is `None`, inputs stay on CPU, and the module is on CPU, so `predict` works.
+- **Step protocol, including the skorch recipe:** move every torch module the estimator holds (`module_` and `criterion_` for skorch), and its optimizers' state, to CPU, then restore the configured values with `setattr`. The recipe moves inputs to the device its module is on, because after a CPU fallback the configured `device` still reads `cuda`. After this, `self.device` is `None`, inputs stay on CPU, and the module is on CPU, so `predict` works.
 
 The spec deliberately leaves the weights' device unspecified. Moving to CPU is the simplest implementation that keeps `predict`, `score` and `promote` working and the parameters unchanged. A GPU driver pays a small prediction-speed cost, which is irrelevant at small-data scale.
 

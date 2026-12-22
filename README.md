@@ -195,7 +195,9 @@ adapter*, matched in a fixed order:
    boosting libraries' `n_estimators` and early stopping) and
    `device_params(gpu)` (optional; the parameter settings that place the
    estimator, given whether a GPU is available — called only in sessions
-   that reserve GPUs);
+   that reserve GPUs). After a refit the model is moved to the CPU and its
+   configured device restored, so `predict` should move inputs to where the
+   model is, not to the configured device;
 3. the built-in LightGBM adapter and, with the `xgboost` extra
    (`uv sync --extra xgboost` / `pip install 'hpo-template[xgboost]'`), the
    XGBoost adapter — one step per boosting round, patience from
@@ -598,7 +600,9 @@ before anything is recorded. What to know:
   GPU but trained on CPU.
 - **Models trained on the driver** (the best-estimator refit and `promote`'s
   refits) use a GPU when the driver sees one and CPU otherwise, replacing an
-  explicit GPU setting with a warning. The parent run records which as
+  explicit GPU setting with a warning. This covers the estimators whose
+  device is resolved, as above; others train on the driver exactly as
+  configured. The parent run records which as
   `refit_device` and `promotion_refit_device` (`cuda`, `cpu`, or `none` when
   nothing was resolved). GPU and CPU training can differ slightly through
   rounding. Parameters and the registered config never change, but the device

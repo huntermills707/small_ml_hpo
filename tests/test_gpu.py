@@ -150,6 +150,7 @@ def test_gpu_setting_in_param_defaults_is_named():
 
 @pytest.mark.parametrize("given, resolved", [
     (0, 0), (0.5, 0.5), (1, 1), (2, 2), (1.0, 1), (0.0001, 0.0001),
+    (10**1000, 10**1000),  # valid; the feasibility check rejects it
 ])
 def test_gpu_counts_accepted_and_parameter_kept(given, resolved):
     search = HoldoutSearch(Ridge(), {}, resources_per_trial={"gpu": given})
@@ -276,6 +277,7 @@ def test_driver_device_asks_torch_first(monkeypatch, count, expected):
 
 @pytest.mark.parametrize("visible, expected", [
     (None, "cuda"), ("0", "cuda"), ("1,0", "cuda"), ("", "cpu"), ("-1", "cpu"),
+    ("98,99", "cpu"), ("1,99", "cuda"), ("99,1", "cpu"), ("GPU-1f2e", "cuda"),
 ])
 def test_driver_device_falls_back_to_nvml(monkeypatch, visible, expected):
     import ctypes
@@ -298,6 +300,25 @@ def test_driver_device_falls_back_to_nvml(monkeypatch, visible, expected):
     else:
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
     assert devices.driver_device() == expected
+
+
+@pytest.mark.parametrize("cuda_build, expected", [(True, "cuda"),
+                                                  (False, "cpu")])
+def test_xgboost_driver_device_ignores_a_cpu_only_torch(
+        monkeypatch, cuda_build, expected):
+    fake = SimpleNamespace(cuda=SimpleNamespace(device_count=lambda: 0))
+    monkeypatch.setitem(sys.modules, "torch", fake)
+    monkeypatch.setattr(devices, "_nvml_device_count", lambda: 1)
+    monkeypatch.setattr(xgb, "build_info", lambda: {"USE_CUDA": cuda_build})
+    assert devices.driver_device() == "cpu"
+    assert devices.driver_device("xgboost") == expected
+    final = XGBRegressor(device="cuda")
+    trained = devices.train_on_driver(
+        final, stepwise.resolve_step_adapter(final), lambda: final.device,
+        "refit") if cuda_build else None
+    if trained:  # left as configured, and no false "sees no GPU" warning
+        assert (trained.result, trained.device, trained.warning) == (
+            "cuda", "cuda", None)
 
 
 def test_driver_device_without_torch_or_nvml_is_cpu(monkeypatch):
@@ -325,7 +346,7 @@ def test_driver_training_keeps_xgboost_params_and_predicts(
         monkeypatch, configured, driver, resolved, trained_with):
     import pickle
 
-    monkeypatch.setattr(devices, "driver_device", lambda: driver)
+    monkeypatch.setattr(devices, "driver_device", lambda *_: driver)
     X, y = make_tiny_xy()
     est = pipe(XGBRegressor(n_estimators=5, device=configured))
     seen = []
@@ -355,7 +376,7 @@ def test_driver_training_keeps_xgboost_params_and_predicts(
 
 def test_driver_training_without_an_adapter_resolves_nothing(monkeypatch):
     monkeypatch.setattr(devices, "driver_device",
-                        lambda: pytest.fail("the driver was inspected"))
+                        lambda *_: pytest.fail("the driver was inspected"))
     X, y = make_tiny_xy()
     lgbm = LGBMRegressor(n_estimators=2, verbosity=-1)
     for adapter in (None, stepwise.resolve_step_adapter(lgbm)):
@@ -368,7 +389,7 @@ def test_driver_training_restores_the_skorch_recipe(monkeypatch):
     pytest.importorskip("torch")
     from tests.test_nn_recipes import make_skorch_net, recipe_data
 
-    monkeypatch.setattr(devices, "driver_device", lambda: "cpu")
+    monkeypatch.setattr(devices, "driver_device", lambda *_: "cpu")
     X, y = recipe_data()
     X, y = X.astype("float32"), y.astype("float32")
     net = make_skorch_net(device="cuda")
@@ -378,6 +399,64 @@ def test_driver_training_restores_the_skorch_recipe(monkeypatch):
     assert trained.device == "cpu" and trained.warning
     assert net.get_params()["device"] == "cuda"
     assert devices.device_snapshot(net) == {"skorch": "cpu"}
+    # still usable here, although it is configured for a GPU
+    assert np.isfinite(net.predict(X)).all()
+    net.partial_fit(X, y)
+    assert net.get_params()["device"] == "cuda"
+
+
+def test_skorch_recipe_without_parameters_predicts_after_a_fallback():
+    """The module's device then comes from its buffers."""
+    torch = pytest.importorskip("torch")
+    from tests.test_nn_recipes import make_skorch_net, recipe_data
+
+    class Fixed(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("weight", torch.ones(2))
+
+        def forward(self, x):
+            return x.float() @ self.weight
+
+    class LearnedScale(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.ones(1))
+
+        def forward(self, y_pred, y_true):
+            return ((self.scale * y_pred - y_true) ** 2).mean()
+
+    X, y = (a.astype("float32") for a in recipe_data())
+    net = make_skorch_net(module=Fixed, criterion=LearnedScale, device="cpu")
+    net.fit(X, y)
+    net.device = "cuda"  # what the driver restores after a CPU fallback
+    np.testing.assert_allclose(net.predict(X), X.sum(axis=1), rtol=1e-4,
+                               atol=1e-5)
+    assert net.device == "cuda"
+
+
+@pytest.mark.parametrize("configured, returned, recorded", [
+    ("cpu", {}, "cpu"),
+    ("cpu:0", {}, "cpu"),
+    ("cuda", {}, "cuda"),
+    (None, {}, "none"),
+    (None, {"device": "cuda"}, "cuda"),
+    (None, {"device": "cpu"}, "cpu"),
+    (None, {"device": "fake-gpu"}, "cuda"),
+])
+def test_driver_records_where_a_protocol_estimator_was_placed(
+        monkeypatch, configured, returned, recorded):
+    class Net(DeviceNet):
+        def device_params(self, gpu):
+            return returned
+
+    monkeypatch.setattr(devices, "driver_device", lambda *_: "cuda")
+    net = Net(log=os.devnull, device=configured)
+    X, y = make_tiny_xy()
+    trained = devices.train_on_driver(
+        net, stepwise.resolve_step_adapter(net), lambda: net.fit(X, y), "refit")
+    assert trained.device == recorded
+    assert net.device == configured
 
 
 # --- the child-run tags (tasks 4.3, 4.4) ----------------------------------------------
@@ -406,6 +485,10 @@ def test_device_tags_for_a_trial_that_never_reported():
 
 
 # --- searches on fake GPUs (tasks 2.2, 2.4, 4.x, 5.x) ---------------------------------
+
+
+# IDs no machine has: XGBoost must not find a real GPU behind a fake one.
+NO_REAL_GPU = {"CUDA_VISIBLE_DEVICES": "98,99"}
 
 
 @pytest.fixture
@@ -532,8 +615,8 @@ XGB_SPACE = {"max_depth": IntDistribution(2, 4)}
 def test_every_fold_is_placed_and_the_config_is_not(
         tmp_path, fake_gpus, monkeypatch, configured):
     log = tmp_path / "log"
-    fake_gpus(2, GPU_TEST_LOG=str(log))
-    monkeypatch.setattr(devices, "driver_device", lambda: "cpu")
+    fake_gpus(2, GPU_TEST_LOG=str(log), **NO_REAL_GPU)
+    monkeypatch.setattr(devices, "driver_device", lambda *_: "cpu")
     search = CVSearch(LoggedXGB(n_estimators=3, device=configured), XGB_SPACE,
                       cv=3, n_trials=2,
                       resources_per_trial={"cpu": 1, "gpu": 1},
@@ -558,7 +641,7 @@ def test_every_fold_is_placed_and_the_config_is_not(
 def test_untried_champion_probe_and_refit_use_the_driver_device(
         tmp_path, fake_gpus, monkeypatch):
     fake_gpus(2)
-    monkeypatch.setattr(devices, "driver_device", lambda: "cpu")
+    monkeypatch.setattr(devices, "driver_device", lambda *_: "cpu")
     calls = []
     original = stepwise._XGBoostAdapter.resolve_device
 
@@ -604,7 +687,7 @@ def test_untried_champion_probe_and_refit_use_the_driver_device(
 def test_protocol_device_method_called_only_in_gpu_sessions(
         tmp_path, fake_gpus, monkeypatch, gpu):
     fake_gpus(2)
-    monkeypatch.setattr(devices, "driver_device", lambda: "cpu")
+    monkeypatch.setattr(devices, "driver_device", lambda *_: "cpu")
     log = tmp_path / "log"
     search = CVSearch(DeviceNet(log=str(log)),
                       {"alpha": FloatDistribution(0, 1)}, cv=2, n_trials=2,
@@ -641,8 +724,8 @@ class RecordingAdapter(stepwise._XGBoostAdapter):
 def test_pruned_trials_keep_devices_and_setup_sees_the_reservation(
         tmp_path, fake_gpus, monkeypatch):
     log = tmp_path / "log"
-    fake_gpus(2, GPU_TEST_LOG=str(log))
-    monkeypatch.setattr(devices, "driver_device", lambda: "cpu")
+    fake_gpus(2, GPU_TEST_LOG=str(log), **NO_REAL_GPU)
+    monkeypatch.setattr(devices, "driver_device", lambda *_: "cpu")
     monkeypatch.setattr(stepwise, "_user_adapters", [RecordingAdapter()])
     search = HoldoutSearch(
         pipe(XGBRegressor(n_estimators=20)),

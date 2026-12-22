@@ -28,7 +28,9 @@ trains one epoch per step under ``hpo_template`` pruning:
   returns the setting to apply to a clone. Unset, the net trains on CPU
   exactly as with ``device="cpu"``; an explicit device always wins.
   ``__setstate__`` keeps it unset: skorch turns ``None`` into ``"cpu"``
-  when unpickling, and trials receive the net pickled.
+  when unpickling, and trials receive the net pickled. Inputs follow the
+  module's actual device, so a net configured for ``"cuda"`` but refitted
+  on a machine without a GPU still predicts, with ``device`` unchanged.
 - the ``PrintLog`` sink is replaced with a module-level function that
   calls ``print`` at run time. skorch's default sink is a reference to the
   ``builtins.print`` object captured at import time, and Ray replaces
@@ -43,6 +45,8 @@ N-steps-versus-N-epochs equivalence test with a fixed seed.
 """
 
 import warnings
+from contextlib import contextmanager
+from itertools import chain
 
 from skorch import NeuralNetRegressor
 from skorch.exceptions import DeviceWarning
@@ -76,6 +80,30 @@ class StepNeuralNetRegressor(NeuralNetRegressor):
             super().__setstate__(state)
         if unset:
             self.device = None  # any weights were loaded onto the CPU
+
+    @contextmanager
+    def _device_of_module(self):
+        """Point skorch at the device the module is on, not the configured
+        one, while it moves inputs and targets."""
+        tensor = next(chain(self.module_.parameters(),
+                            self.module_.buffers()), None)
+        if tensor is None:
+            yield
+            return
+        configured = self.device
+        self.device = tensor.device
+        try:
+            yield
+        finally:
+            self.device = configured
+
+    def infer(self, x, **fit_params):
+        with self._device_of_module():
+            return super().infer(x, **fit_params)
+
+    def get_loss(self, y_pred, y_true, *args, **kwargs):
+        with self._device_of_module():
+            return super().get_loss(y_pred, y_true, *args, **kwargs)
 
     def fit_step(self, X, y):
         # The first step starts from scratch; later steps continue the

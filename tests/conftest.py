@@ -1,5 +1,6 @@
 """Shared test fixtures: a tiny learnable tabular dataset and search setup."""
 
+import json
 import os
 import shutil
 import tempfile
@@ -79,14 +80,14 @@ def require_xgboost_cuda():
     """Skip unless XGBoost really trains on a GPU here (a probe fit: XGBoost
     has no device query, and falls back to CPU with only a warning)."""
     xgboost = pytest.importorskip("xgboost")
-    from hpo_template.devices import device_snapshot
-
     probe = xgboost.XGBRegressor(n_estimators=1, device="cuda", verbosity=0)
     try:
         probe.fit(np.zeros((4, 1)), np.arange(4.0))
     except xgboost.core.XGBoostError as exc:
         pytest.skip(f"XGBoost cannot use a CUDA device: {exc}")
-    if device_snapshot(probe) != {"xgboost": "cuda"}:
+    # read here, not through device_snapshot: the tests this gates check it
+    config = json.loads(probe.get_booster().save_config())
+    if not config["learner"]["generic_param"]["device"].startswith("cuda"):
         pytest.skip("XGBoost cannot use a CUDA device here")
 
 

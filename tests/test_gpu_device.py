@@ -14,7 +14,7 @@ import ray
 from optuna.distributions import FloatDistribution, IntDistribution
 from sklearn.base import BaseEstimator, RegressorMixin
 
-from hpo_template import CVSearch, HoldoutSearch, tracking
+from hpo_template import CVSearch, HoldoutSearch, devices, stepwise, tracking
 from tests.conftest import require_torch_cuda, require_xgboost_cuda
 from tests.test_gpu import children, parent, pipe, store
 
@@ -64,10 +64,10 @@ def xgb_search(tmp_path, stepwise=True, device=None, low=0.05, **kw):
     return CVSearch(final, {"max_depth": IntDistribution(2, 4)}, cv=2, **kw)
 
 
-def skorch_search(tmp_path, stepwise=True, low=0.01, **kw):
+def skorch_search(tmp_path, stepwise=True, device=None, low=0.01, **kw):
     from tests.test_nn_recipes import make_skorch_net
 
-    net = make_skorch_net()
+    net = make_skorch_net(device=device)
     kw = {"n_trials": 2, "resources_per_trial": GPU, **store(tmp_path), **kw}
     if stepwise:
         return HoldoutSearch(
@@ -173,18 +173,19 @@ def test_trials_without_a_reservation_see_no_gpu(tmp_path):
 # --- models trained on the driver (task 6.4) ----------------------------------------------
 
 
-def check_driver_models(make, tmp_path, expected):
+def check_driver_models(make, tmp_path, expected, device=None):
     """Two sessions, so the second refits (and probes) an untried champion."""
     X, y = data()
-    first = make(tmp_path, low=0.05, model_name="m").fit(X, y)
+    first = make(tmp_path, device=device, low=0.05, model_name="m").fit(X, y)
     first.promote(X, y)
-    second = make(tmp_path, low=0.04, model_name="m").fit(X, y)
+    second = make(tmp_path, device=device, low=0.04, model_name="m").fit(X, y)
     assert first.best_params_ not in list(second.cv_results_["params"])
     outcome = second.promote(X, y)
     assert outcome.champion_test is not None
     assert np.isfinite(second.predict(X)).all()
     assert np.isfinite(second.score(X, y))
-    assert second.best_estimator_.steps[-1][1].get_params()["device"] is None
+    assert second.best_estimator_.steps[-1][1].get_params()["device"] \
+        == device
     params = parent(second).params
     assert params["refit_device"] == expected
     assert params["promotion_refit_device"] == expected
@@ -194,6 +195,22 @@ def check_driver_models(make, tmp_path, expected):
     promoted = mlflow.sklearn.load_model(
         f"models:/m/{outcome.champion_version}")
     assert np.isfinite(promoted.predict(X)).all()
+
+
+def test_refitted_skorch_net_accepts_cuda_tensors(tmp_path):
+    require_torch_cuda()
+    import torch
+
+    from tests.test_nn_recipes import make_skorch_net
+
+    X, y = data()
+    net = make_skorch_net()
+    trained = devices.train_on_driver(
+        net, stepwise.resolve_step_adapter(net), lambda: net.fit(X, y),
+        "refit")
+    assert trained.device == "cuda" and net.device is None
+    np.testing.assert_allclose(net.predict(torch.from_numpy(X).to("cuda")),
+                               net.predict(X), rtol=1e-5)
 
 
 MAKERS = {"xgboost": (xgb_search, require_xgboost_cuda),
@@ -207,8 +224,9 @@ def test_driver_with_a_gpu(tmp_path, library):
     check_driver_models(make, tmp_path, "cuda")
 
 
+@pytest.mark.parametrize("device", [None, "cuda"])
 @pytest.mark.parametrize("library", list(MAKERS))
-def test_driver_without_a_gpu(tmp_path, library, gpu_ray):
+def test_driver_without_a_gpu(tmp_path, library, device, gpu_ray):
     """CUDA visibility is fixed once checked, so the GPU-less driver is a
     subprocess connected to this process's Ray instance."""
     MAKERS[library][1]()
@@ -218,7 +236,7 @@ def test_driver_without_a_gpu(tmp_path, library, gpu_ray):
         "from hpo_template.devices import driver_device\n"
         "assert driver_device() == 'cpu'\n"
         f"check_driver_models(MAKERS[{library!r}][0], "
-        "pathlib.Path(sys.argv[1]), 'cpu')\n"
+        f"pathlib.Path(sys.argv[1]), 'cpu', device={device!r})\n"
     )
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "RAY_ADDRESS": gpu_ray,
            "PYTHONPATH": str(REPO)}
