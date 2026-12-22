@@ -95,6 +95,14 @@ class TrialRecord:
                 return int(result["best_step"])
         return None
 
+    def latest_devices(self) -> dict[str, str] | None:
+        """The effective devices of the last report that carried them, or
+        None for a trial that never reported any (design D9)."""
+        for result in reversed(self.results):
+            if "devices" in result:
+                return dict(result["devices"])
+        return None
+
     def latest_snapshot(self) -> dict[str, Any] | None:
         """The effective-thread snapshot of the last report that carried
         one (design D7). A pruned step-wise trial's last landed step
@@ -403,6 +411,7 @@ def run_tuning(
         return_train_score=return_train_score,
         error_score=np.nan if error_score is None else error_score,
         trial_cpus=resources["cpu"],
+        trial_gpus=resources.get("gpu", 0),
     )
     trainable = tune.with_resources(trainable, resources)
 

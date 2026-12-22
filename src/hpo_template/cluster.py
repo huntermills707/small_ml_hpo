@@ -132,28 +132,44 @@ def alive_nodes() -> list[dict]:
     return [node for node in ray.nodes() if node.get("Alive")]
 
 
-def check_feasible(resources: dict[str, int]) -> None:
+def check_feasible(resources: dict[str, int | float]) -> None:
     """Reject a per-trial reservation no alive node can fit (design D5)."""
     cpu = resources.get("cpu", 1)
     memory = resources.get("memory", 0)
+    gpu = resources.get("gpu", 0)
+    gpu_request = f" and {gpu:g} GPU(s)" if gpu else ""
     nodes = alive_nodes()
     if not nodes:
         raise ValueError(
             f"resources_per_trial requests {cpu} CPU(s) and {memory} bytes "
-            "of memory per trial, but the cluster has no alive nodes"
+            f"of memory{gpu_request} per trial, but the cluster has no "
+            "alive nodes"
         )
     max_cpu = 0
     max_memory = 0
+    max_gpu = 0
     for node in nodes:
         capacities = node.get("Resources", {})
         node_cpu = capacities.get("CPU", 0)
         node_memory = capacities.get("memory", 0)
-        if node_cpu >= cpu and node_memory >= memory:
+        node_gpu = capacities.get("GPU", 0)
+        if node_cpu >= cpu and node_memory >= memory and node_gpu >= gpu:
             return
         max_cpu = max(max_cpu, node_cpu)
         max_memory = max(max_memory, node_memory)
+        max_gpu = max(max_gpu, node_gpu)
     # The maxima are reported separately: the node with the most CPUs need
     # not be the one with the most memory, and either may be the constraint.
+    # GPUs are mentioned only when the request includes one.
+    if gpu:
+        raise ValueError(
+            f"resources_per_trial requests {cpu} CPU(s), {memory} bytes of "
+            f"memory and {gpu:g} GPU(s) per trial, but no alive node has "
+            f"them all: the most CPUs on any node is {max_cpu}, the most "
+            f"memory is {max_memory} bytes and the most GPUs is "
+            f"{max_gpu:g}; lower the request or add a node that can fit one "
+            "trial"
+        )
     raise ValueError(
         f"resources_per_trial requests {cpu} CPU(s) and {memory} bytes of "
         f"memory per trial, but no alive node has both: the most CPUs on "

@@ -66,7 +66,8 @@ def test_parent_run_records_every_field(tmp_path, monkeypatch):
     assert p["cv_folds_digest"] == tracking.folds_digest(
         list(KFold(n_splits=3).split(X, y)))
     assert p["max_concurrent_trials"] == "2"  # make_search default
-    assert json.loads(p["resources_per_trial"]) == {"cpu": 1, "memory": 0}
+    assert json.loads(p["resources_per_trial"]) == {
+        "cpu": 1, "memory": 0, "gpu": 0}
     assert p["ray_address"]
     assert p["artifact_location"].startswith("file://")
     assert p["storage_path"] == tracking.resolve_storage_path(None)
@@ -396,7 +397,8 @@ def test_parent_run_records_concurrency_resources_and_address(tmp_path):
     run = s._client.get_run(s.parent_run_id_)
     p = run.data.params
     assert p["max_concurrent_trials"] == "2"
-    assert json.loads(p["resources_per_trial"]) == {"cpu": 1, "memory": 2**30}
+    assert json.loads(p["resources_per_trial"]) == {
+        "cpu": 1, "memory": 2**30, "gpu": 0}
     import ray
 
     assert p["ray_address"] == ray.get_runtime_context().gcs_address

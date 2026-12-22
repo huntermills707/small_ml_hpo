@@ -51,14 +51,16 @@ def ray_temp_dir():
 
 @pytest.fixture(autouse=True)
 def _unmarked_tests_do_not_start_ray(request):
-    """Keep the default (fast) run honest: starting Ray needs ``slow``.
+    """Keep the default (fast) run honest: starting Ray needs ``slow``
+    (or ``gpu`` / ``k8s``).
 
     Catches a test that would start Ray itself; in a full run a test can
     still reuse Ray started by an earlier slow test, so check new tests
     with a plain ``pytest`` run, which selects no slow tests.
     """
     if (request.node.get_closest_marker("slow")
-            or request.node.get_closest_marker("k8s")):
+            or request.node.get_closest_marker("k8s")
+            or request.node.get_closest_marker("gpu")):
         yield
         return
     import ray
@@ -71,6 +73,28 @@ def _unmarked_tests_do_not_start_ray(request):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ray, "init", refuse)
         yield
+
+
+def require_xgboost_cuda():
+    """Skip unless XGBoost really trains on a GPU here (a probe fit: XGBoost
+    has no device query, and falls back to CPU with only a warning)."""
+    xgboost = pytest.importorskip("xgboost")
+    from hpo_template.devices import device_snapshot
+
+    probe = xgboost.XGBRegressor(n_estimators=1, device="cuda", verbosity=0)
+    try:
+        probe.fit(np.zeros((4, 1)), np.arange(4.0))
+    except xgboost.core.XGBoostError as exc:
+        pytest.skip(f"XGBoost cannot use a CUDA device: {exc}")
+    if device_snapshot(probe) != {"xgboost": "cuda"}:
+        pytest.skip("XGBoost cannot use a CUDA device here")
+
+
+def require_torch_cuda():
+    """Skip unless torch sees a CUDA device."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("torch sees no CUDA device")
 
 
 def make_tiny_frame(seed: int = 42, n_months: int = 10, rows_per_month: int = 50) -> pd.DataFrame:

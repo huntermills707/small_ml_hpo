@@ -39,6 +39,7 @@ Constraints:
 - Selecting GPUs by model (`accelerator_type`) or handling clusters with mixed GPU types.
 - Spreading one model across several GPUs. A trial may reserve 2 GPUs, but adapters place it on the first one (`cuda`).
 - Capping GPU memory per trial. Sharing a GPU is the user's judgement call (see Risks).
+- TensorFlow. It has been sunset, so nothing here supports or tests it; Keras runs on the torch or JAX backend.
 - Promising which device a fitted model's weights live on. Users convert artifacts (to ONNX, for example) for deployment.
 
 ## Decisions
@@ -87,7 +88,7 @@ The protocol method is named `device_params(self, gpu: bool) -> dict`. It must n
 
 The device string is always `cuda`, never `cuda:<n>`. After D3, the trial's first visible device is CUDA's device 0. An explicit user ordinal such as `cuda:1` is used as given and refers to the trial's visible devices, which the docs will point out.
 
-The skorch recipe's default `device` changes from `"cpu"` to `None`. skorch's own default is `"cpu"`, and an explicit `"cpu"` must take precedence, so the recipe needs a separate "unset" value, the same reasoning as `n_jobs=None`. With `None` and no resolution, the module and inputs stay on CPU. The visible change is `get_params()["device"]`, which is now `None`.
+The skorch recipe's default `device` changes from `"cpu"` to `None`. skorch's own default is `"cpu"`, and an explicit `"cpu"` must take precedence, so the recipe needs a separate "unset" value, the same reasoning as `n_jobs=None`. With `None` and no resolution, the module and inputs stay on CPU. skorch's `__setstate__` turns a `None` device into `"cpu"`, and trials receive the net pickled, so the recipe overrides it to keep the device unset; otherwise every trial would see an explicit `"cpu"` and train on CPU. The visible change is `get_params()["device"]`, which is now `None`.
 
 ### D5: Adapters are resolved for every final estimator in GPU sessions
 
@@ -117,7 +118,7 @@ The clone gets `adapter.resolve_device(final, gpu=(result == "cuda"))`. When an 
 To keep the best estimator's parameters equal to the config, driver training on a resolved device ends with a `finalize_device(fitted_final, configured_params)` step on the adapter:
 
 - **XGBoost:** set the booster to CPU (`get_booster().set_param({"device": "cpu"})`), then restore the configured `device` with `setattr` on the estimator. This avoids `set_params`, which would push the value into the booster again.
-- **skorch recipe:** move `module_` and `criterion_` to CPU (with `net.module_.to("cpu")` and the same for the criterion), then restore `device` with `setattr`. After this, `self.device` is `None`, inputs stay on CPU, and the module is on CPU, so `predict` works.
+- **Step protocol, including the skorch recipe:** move every torch module the estimator holds (`module_` and `criterion_` for skorch), and its optimizers' state, to CPU, then restore the configured values with `setattr`. After this, `self.device` is `None`, inputs stay on CPU, and the module is on CPU, so `predict` works.
 
 The spec deliberately leaves the weights' device unspecified. Moving to CPU is the simplest implementation that keeps `predict`, `score` and `promote` working and the parameters unchanged. A GPU driver pays a small prediction-speed cost, which is irrelevant at small-data scale.
 
@@ -127,7 +128,7 @@ Rejected alternative: keeping the effective device in the parameters. That break
 
 The trial's step and final reports gain a `devices` map next to the thread snapshot. Each entry is read from the fitted object, not from its configuration:
 
-- **XGBoost:** `json.loads(booster.save_config())["learner"]["generic_param"]["device"]`, which reflects the device after any fallback.
+- **XGBoost:** (step reports read the in-training booster, which the adapter passes along with each step, because the estimator has none until `fit` ends) `json.loads(booster.save_config())["learner"]["generic_param"]["device"]`, which reflects the device after any fallback.
 - **LightGBM:** `cpu` unless `device_type`/`device` (from `get_params()` or `_other_params`) is a GPU value and training succeeded.
 - **skorch recipe:** `next(net.module_.parameters()).device.type`.
 - **Keras (torch backend):** the device of the model's first variable.
@@ -139,16 +140,16 @@ The snapshot function receives the fitted final estimator. The warning rule is: 
 
 - **Parent run:**
   - `resources_per_trial` canonical JSON now always includes `gpu`.
-  - `refit_device` is `cuda`, `cpu` or `none`, written when the best estimator is refit and omitted when `refit=False`.
-  - `promotion_refit_device` is written at `promote()` the same way.
+  - `refit_device` is `cuda`, `cpu` or `none` (nothing resolved: no GPU reservation, or no device resolution for the estimator; an explicit CPU setting records `cpu`), written when the best estimator is refit and omitted when `refit=False`.
+  - `promotion_refit_device` is written at `promote()` the same way (`none` when no champion was refit).
   - The fallback warning, when one is emitted.
 - **Child run:** the `devices` map and the device warning, following the naming of the existing thread-count parameters.
 
 ### D11: CUDA torch for the GPU test host through an opt-in, conflicting extra
 
-A `torch-cuda` extra (`torch`, `skorch`) installs torch from an explicit PyTorch CUDA index, for example `pytorch-cu128`. Choose the newest CUDA index that publishes the locked torch version with Turing (`sm_75`) in `torch.cuda.get_arch_list()`; the RTX 2060 Super is Turing.
+A `torch-cuda` extra (`torch`, `skorch`) installs torch from an explicit PyTorch CUDA index, here `pytorch-cu132`, the only index that publishes torch 2.15. It is the result of this rule: choose the newest CUDA index that publishes the locked torch version with Turing (`sm_75`) in `torch.cuda.get_arch_list()`; the RTX 2060 Super is Turing.
 
-- `[tool.uv] conflicts` declares `torch` and `torch-cuda` as mutually exclusive, and the torch source is gated per extra (`{ index = "pytorch-cpu", extra = "torch" }`, `{ index = "pytorch-cu128", extra = "torch-cuda" }`), so one lockfile pins both.
+- `[tool.uv] conflicts` declares `torch` and `torch-cuda` as mutually exclusive, and the torch source is gated per extra (`{ index = "pytorch-cpu", extra = "torch" }`, `{ index = "pytorch-cu132", extra = "torch-cuda" }`), so one lockfile pins both.
 - The GPU host installs with `uv sync --extra torch-cuda --extra xgboost --extra keras`, then starts Ray from that environment.
 - The `keras` extra uses whichever torch is installed.
 
@@ -172,11 +173,17 @@ Rejected alternative: installing CUDA torch outside the lockfile on the server. 
 
 ## Risks / Trade-offs
 
-- **Trials that share a GPU can exhaust each other's VRAM.** Ray schedules fractions without enforcing memory. → Documented as a limitation; choosing a share is up to the user. The docs name the per-library behaviour: torch caches allocations, JAX preallocates about 75% unless `XLA_PYTHON_CLIENT_PREALLOCATE=false`, and TensorFlow grabs all VRAM unless `TF_FORCE_GPU_ALLOW_GROWTH=true`.
+- **Trials that share a GPU can exhaust each other's VRAM.** Ray schedules fractions without enforcing memory. → Documented as a limitation; choosing a share is up to the user. The docs name the per-library behaviour: torch caches allocations, and JAX preallocates about 75% unless `XLA_PYTHON_CLIENT_PREALLOCATE=false`.
 - **GPU-trained trials and CPU refits can differ slightly.** XGBoost's GPU and CPU `hist` results aren't bit-identical. → `refit_device` is recorded, so a mismatch is visible. Remote GPU refits are a possible follow-up.
 - **Worker images can lack CUDA builds.** → The trial runs on CPU and the D9 warning appears on every child run. The docs list the cluster prerequisites.
 - **A worker process could have checked CUDA before D3 runs.** → Ray Tune runs function trainables in fresh actor processes. A `gpu` test asserts that two concurrent trials see different physical devices and that a 0-GPU trial sees none.
-- **XGBoost's per-step scoring copies host data to a CUDA booster on every step** (`inplace_predict`). → Correct, but possibly slow. Spike in task 3.4, with the outcome recorded here.
+- **XGBoost's per-step scoring copies host data to a CUDA booster on every step** (`inplace_predict`). → Correct, and cheap enough at this template's data sizes; no follow-up. Spike (RTX 2060 Super, 4 threads, 20 features, 200 steps, median of 3), scoring cost per step:
+
+  | Rows | CPU booster | CUDA booster |
+  |---|---|---|
+  | 500 | 0.8 ms | 1.2 ms |
+  | 5,000 | 1.2 ms | 1.4 ms |
+  | 50,000 | 5.3 ms | 3.3 ms |
 - **Some recognised GPU settings are refused without a GPU reservation** (D6), turning some sessions that used to start into `fit` errors. → This is listed in the migration notes. Those sessions would now crash inside every trial anyway, because of D3.
 
 ## Migration Plan

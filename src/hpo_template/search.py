@@ -33,7 +33,7 @@ from sklearn.utils import check_random_state
 from sklearn.utils.metaestimators import available_if
 from sklearn.utils.validation import check_consistent_length, check_is_fitted
 
-from hpo_template import cluster, promotion, storage, tracking
+from hpo_template import cluster, devices, promotion, storage, tracking
 from hpo_template import tuning as tuning_mod
 from hpo_template.data import data_digest, feature_schema, log_dataset_input
 from hpo_template.seeds import Candidate, select_seeds
@@ -45,6 +45,7 @@ from hpo_template.space import (
     serialize_distributions,
     validate_distributions,
 )
+from hpo_template.stepwise import resolve_step_adapter
 
 DEFAULT_TRACKING_URI = "sqlite:///./mlruns/mlflow.db"
 
@@ -81,6 +82,20 @@ def _derive_seeds(random_state: Any) -> tuple[int, int]:
     refit_seed = int(rng.randint(0, _SEED_BOUND))
     sampler_seed = int(rng.randint(0, _SEED_BOUND))
     return sampler_seed, refit_seed
+
+
+def _is_gpu_count(amount: Any) -> bool:
+    """0, a fraction Ray can schedule, or a whole number of GPUs.
+
+    Stricter than Ray, which accepts 1.5 (a model trains on one GPU) and
+    rejects fractions finer than 0.0001 only once tuning has started.
+    """
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)) \
+            or not math.isfinite(amount):
+        return False
+    if 0 < amount < 1:
+        return amount >= 0.0001 and round(amount, 4) == amount
+    return amount >= 0 and amount == int(amount)
 
 
 def _best_estimator_has(attr: str) -> Any:
@@ -129,9 +144,12 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
 
     - ``max_concurrent_trials``: how many trials run at once (default 4).
     - ``resources_per_trial``: what each trial reserves while it runs, as
-      ``{"cpu": m, "memory": k}`` — ``cpu`` a whole number ≥ 1, ``memory``
-      bytes or a size string such as ``"4GB"``/``"4GiB"``. ``None`` reserves
-      1 CPU. Each trial runs entirely on one node.
+      ``{"cpu": m, "memory": k, "gpu": g}`` — ``cpu`` a whole number ≥ 1,
+      ``memory`` bytes or a size string such as ``"4GB"``/``"4GiB"``, ``gpu``
+      0, a fraction below 1 (trials share a GPU, without memory isolation)
+      or a whole number. ``None`` reserves 1 CPU; GPUs are opt-in, and a
+      trial that reserves none sees none. Each trial runs entirely on one
+      node.
     - ``ray_address``: which Ray instance trials run on. ``None`` reuses a
       connection the process already has, else ``RAY_ADDRESS``, else starts
       a new local instance; ``"auto"`` or ``"host:6379"`` joins the cluster
@@ -168,6 +186,7 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
             "_promotion_snapshot", "_test_digests", "_score_calls",
             "_last_test_score", "_promoted", "_promotion_outcome",
             "_promotion_conflict", "_resolved_resources", "_pruning_settings",
+            "_device_adapter",
         ):
             self.__dict__.pop(name, None)
 
@@ -257,12 +276,14 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
                 )
             for resource, amount in self.resources_per_trial.items():
                 if resource == "gpu":
-                    raise ValueError(
-                        "resources_per_trial supports only CPU and memory "
-                        f"reservations for now, got a 'gpu' request: "
-                        f"{amount!r}"
-                    )
-                if resource == "cpu":
+                    if not _is_gpu_count(amount):
+                        raise ValueError(
+                            "resources_per_trial['gpu'] must be 0, a "
+                            "fraction from 0.0001 up to but not including 1 "
+                            "with at most four decimal places, or a whole "
+                            f"number of GPUs, got {amount!r}"
+                        )
+                elif resource == "cpu":
                     if isinstance(amount, bool) or not isinstance(amount, int) \
                             or amount < 1:
                         raise ValueError(
@@ -288,8 +309,8 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
                 else:
                     raise ValueError(
                         f"unknown resource '{resource}' in "
-                        "resources_per_trial; only 'cpu' and 'memory' are "
-                        "supported"
+                        "resources_per_trial; only 'cpu', 'memory' and "
+                        "'gpu' are supported"
                     )
         self._resolved_resources = self._resolve_resources()
         if self.ray_address is not None:
@@ -308,7 +329,7 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
                 raise ValueError(cluster.RAY_CLIENT_ERROR)
         storage.check(self.artifact_location, self.storage_path)
 
-    def _resolve_resources(self) -> dict[str, int]:
+    def _resolve_resources(self) -> dict[str, int | float]:
         """The private per-trial reservation (design D1); the parameter
         itself is never mutated, so ``get_params()`` returns what the user
         passed. A memory request of 0 (or none) reserves no memory."""
@@ -319,6 +340,8 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
             memory = cluster.parse_size(memory)
         if memory:
             resolved["memory"] = memory
+        gpu = given.get("gpu", 0)
+        resolved["gpu"] = gpu if 0 < gpu < 1 else int(gpu)
         return resolved
 
     # --- fit ---------------------------------------------------------------------
@@ -334,6 +357,11 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
             self.estimator, self.param_distributions, self.param_defaults,
             self.mode,
         )
+        gpu_session = self._resolved_resources["gpu"] > 0
+        if not gpu_session:
+            devices.reject_gpu_settings(
+                self.estimator, self.param_distributions, self.param_defaults
+            )
         # Materialize the folds once, on the driver, before Ray starts, so
         # every trial and the promotion refit use identical folds.
         folds, cv_description = self._resolve_folds(X, y, groups)
@@ -361,6 +389,14 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
         resolve = getattr(self.estimator, "resolve_step_adapter", None)
         if callable(resolve):
             step_adapter = resolve()
+        elif gpu_session:
+            # Every final estimator gets device resolution (GPU design D5),
+            # not only StepwisePipeline's; no match simply means none.
+            step_adapter = resolve_step_adapter(
+                devices.final_estimator(self.estimator)
+            )
+        # What the driver places its own models with; None resolves nothing.
+        device_adapter = step_adapter if gpu_session else None
         # Connect to Ray and check the reservation is feasible, after the
         # cheap checks (so a typo fails without starting Ray) and still
         # before anything is recorded (designs D4/D5).
@@ -434,6 +470,7 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
                 {
                     "cpu": self._resolved_resources["cpu"],
                     "memory": self._resolved_resources.get("memory", 0),
+                    "gpu": self._resolved_resources["gpu"],
                 },
                 sort_keys=True, separators=(",", ":"),
             ),
@@ -510,6 +547,7 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
                 max_iter=step_budget,
                 provenance_by_trial=provenance_by_trial,
                 trial_cpus=self._resolved_resources["cpu"],
+                trial_gpus=self._resolved_resources["gpu"],
             )
             rows = tracking.build_trials_rows(
                 recorder,
@@ -548,10 +586,19 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
                 refit_config.update(
                     promotion.apply_refit_seed(best_estimator, refit_seed)
                 )
-                if enable_pruning:
-                    best_estimator.fit_with_length(X, y, int(best_row.best_step))
-                else:
-                    best_estimator.fit(X, y)
+                trained = devices.train_on_driver(
+                    best_estimator, device_adapter,
+                    lambda: (
+                        best_estimator.fit_with_length(
+                            X, y, int(best_row.best_step))
+                        if enable_pruning else best_estimator.fit(X, y)
+                    ),
+                    "best estimator's refit",
+                )
+                client.log_param(parent_id, "refit_device", trained.device)
+                if trained.warning:
+                    warnings.warn(trained.warning, UserWarning, stacklevel=2)
+                    tracking.add_warning(client, parent_id, trained.warning)
 
             # 8. Prepare every fitted result before completing the parent run.
             cv_results = self._build_cv_results(rows, recorder)
@@ -594,6 +641,7 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
         self._refit_seed = refit_seed
         self._refit_config = refit_config
         self._pruning_settings = pruning
+        self._device_adapter = device_adapter
         self._stepwise = enable_pruning
         self._best_training_length = (
             int(best_row.best_step) if enable_pruning else None

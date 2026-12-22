@@ -24,9 +24,11 @@ pruning scheduler's budget, never an estimator setting.
 steps (the best step of a stepwise trial), used by the search's refit and
 by promotion.
 
-GPU stays out of scope: ``prepare_trial`` is the hook a later change
-extends with device placement; for now adapters use it to resolve unset
-all-cores thread settings to the trial's CPU reservation.
+Adapters also place the estimator. ``prepare_trial`` runs in trials only and
+resolves unset all-cores thread settings to the trial's CPU reservation.
+``resolve_device`` returns the parameter settings that select a device; it is
+used in sessions that reserve GPUs, both in the trials and for the models the
+driver trains.
 """
 
 from __future__ import annotations
@@ -44,6 +46,12 @@ from sklearn.base import (
     is_classifier,
 )
 from sklearn.pipeline import Pipeline
+
+from hpo_template.devices import (
+    is_gpu_value,
+    move_torch_state_to_cpu,
+    restore_params,
+)
 
 # LightGBM parameter names (and aliases) that configure early-stopping patience.
 EARLY_STOPPING_KEYS = (
@@ -89,7 +97,9 @@ class StepTracker:
         on_step: Callable[[int, float, int], None],
         patience: int | None = None,
         declared_length: int | None = None,
+        on_model: Callable[[Any], None] | None = None,
     ) -> None:
+        self.on_model = on_model
         self.max_steps = int(max_steps)
         self.on_step = on_step
         self.patience = patience
@@ -99,8 +109,14 @@ class StepTracker:
         self.best_score = float("-inf")
         self.since_best = 0
 
-    def report(self, step: int, score: float) -> bool:
-        """Record one step; return True when training must stop."""
+    def report(self, step: int, score: float, model: Any = None) -> bool:
+        """Record one step; return True when training must stop.
+
+        ``model`` is the library's in-training model, passed by adapters
+        whose estimator exposes it only once training has ended.
+        """
+        if model is not None and self.on_model is not None:
+            self.on_model(model)
         score = float(score)
         if score > self.best_score:
             self.best_score = score
@@ -179,9 +195,30 @@ class StepAdapter:
 
     def prepare_trial(self, final: Any, resources: dict[str, Any]) -> None:
         """Prepare the trial's own clone before training, given the trial's
-        reserved resources. Applies to the trial clone only: the recorded
-        config, the best estimator's refit and promotion refits are never
-        touched."""
+        reserved resources: ``{"cpu": int, "gpu": int | float}``. Applies to
+        the trial clone only: the recorded config, the best estimator's
+        refit and promotion refits are never touched."""
+
+    def resolve_device(self, final: Any, gpu: bool) -> dict[str, Any]:
+        """Parameter settings that place ``final``, given whether a GPU is
+        available; empty to leave it as configured.
+
+        Called only in sessions that reserve GPUs. The system applies the
+        settings to a clone, and they must decide the device on their own so
+        that further clones keep it. Must not change ``final``; explicit
+        settings should win, except a GPU setting when there is no GPU.
+        """
+        return {}
+
+    def resolves_device(self, final: Any) -> bool:
+        """Whether this adapter resolves devices for ``final`` at all."""
+        return type(self).resolve_device is not StepAdapter.resolve_device
+
+    def finalize_device(self, fitted: Any, configured: dict[str, Any]) -> None:
+        """Restore ``configured`` (the values :meth:`resolve_device`
+        replaced) on a model the driver has trained, leaving it usable for
+        prediction."""
+        restore_params(fitted, configured)
 
 
 class CallbackStepAdapter(StepAdapter):
@@ -577,7 +614,7 @@ class _XGBoostCallback:
             return False  # no new round since the last report
         score = float(self._scorer(self._view(model, iteration),
                                    self._X_val, self._y_val))
-        return self._tracker.report(iteration, score)
+        return self._tracker.report(iteration, score, model)
 
 
 class _XGBoostAdapter(CallbackStepAdapter):
@@ -675,9 +712,20 @@ class _XGBoostAdapter(CallbackStepAdapter):
         if final.get_params().get("n_jobs") is None:
             final.set_params(n_jobs=int(resources["cpu"]))
 
+    def resolve_device(self, final: Any, gpu: bool) -> dict[str, Any]:
+        device = final.get_params().get("device")
+        if gpu:
+            return {"device": "cuda"} if device is None else {}
+        return {"device": "cpu"} if is_gpu_value(device) else {}
+
+    def finalize_device(self, fitted: Any, configured: dict[str, Any]) -> None:
+        fitted.get_booster().set_param({"device": "cpu"})
+        super().finalize_device(fitted, configured)
+
 
 class _ProtocolAdapter(LoopStepAdapter):
-    """The step protocol: fit_step / get_step_limit / get_step_patience."""
+    """The step protocol: fit_step / get_step_limit / get_step_patience /
+    device_params."""
 
     name = "step-protocol"
     step_method = "fit_step"
@@ -702,6 +750,18 @@ class _ProtocolAdapter(LoopStepAdapter):
     def step(self, final: Any, Xt: Any, y: Any, *,
              first: bool, classes: np.ndarray | None) -> None:
         final.fit_step(Xt, y)
+
+    def resolves_device(self, final: Any) -> bool:
+        return callable(getattr(final, "device_params", None))
+
+    def resolve_device(self, final: Any, gpu: bool) -> dict[str, Any]:
+        if not self.resolves_device(final):
+            return {}
+        return dict(final.device_params(gpu=gpu) or {})
+
+    def finalize_device(self, fitted: Any, configured: dict[str, Any]) -> None:
+        move_torch_state_to_cpu(fitted)
+        super().finalize_device(fitted, configured)
 
 
 class _PartialFitAdapter(LoopStepAdapter):
@@ -813,6 +873,7 @@ class StepwisePipeline(Pipeline):
         max_steps: int,
         on_step: Callable[[int, float, int], None],
         adapter: StepAdapter | None = None,
+        on_model: Callable[[Any], None] | None = None,
     ) -> StepwiseResult:
         """Train the final estimator step by step on one split.
 
@@ -824,7 +885,9 @@ class StepwisePipeline(Pipeline):
 
         ``adapter`` is the driver-resolved adapter shipped with the trial
         payload; when None (driver-side calls), the adapter is resolved
-        here through the registry.
+        here through the registry. ``on_model`` receives the library's
+        in-training model just before a step is reported, for adapters whose
+        estimator exposes it only once training has ended.
         """
         adapter = adapter or self._require_steps()
         final = self.steps[-1][1]
@@ -834,6 +897,7 @@ class StepwisePipeline(Pipeline):
             on_step=on_step,
             patience=adapter.patience(final),
             declared_length=adapter.declared_length(final),
+            on_model=on_model,
         )
         adapter.fit_steps(self, final, Xt, y, X_val, y_val,
                           scorer=scorer, tracker=tracker)

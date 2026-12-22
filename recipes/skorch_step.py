@@ -23,6 +23,12 @@ trains one epoch per step under ``hpo_template`` pruning:
   reduces it). Epoch-counted schedulers such as ``StepLR`` are unaffected
   and are fine.
 
+- ``device`` defaults to ``None`` (unset) instead of skorch's ``"cpu"``,
+  so a session that reserves GPUs can place the net: ``device_params``
+  returns the setting to apply to a clone. Unset, the net trains on CPU
+  exactly as with ``device="cpu"``; an explicit device always wins.
+  ``__setstate__`` keeps it unset: skorch turns ``None`` into ``"cpu"``
+  when unpickling, and trials receive the net pickled.
 - the ``PrintLog`` sink is replaced with a module-level function that
   calls ``print`` at run time. skorch's default sink is a reference to the
   ``builtins.print`` object captured at import time, and Ray replaces
@@ -36,7 +42,10 @@ Verified in ``tests/test_nn_recipes.py``: the generic
 N-steps-versus-N-epochs equivalence test with a fixed seed.
 """
 
+import warnings
+
 from skorch import NeuralNetRegressor
+from skorch.exceptions import DeviceWarning
 
 
 def _stdout_sink(text):
@@ -53,10 +62,20 @@ class StepNeuralNetRegressor(NeuralNetRegressor):
     def __init__(self, module, *args, step_patience=None, step_seed=None,
                  **kwargs):
         kwargs.setdefault("train_split", None)
+        kwargs.setdefault("device", None)
         kwargs.setdefault("callbacks__print_log__sink", _stdout_sink)
         super().__init__(module, *args, **kwargs)
         self.step_patience = step_patience
         self.step_seed = step_seed
+
+    def __setstate__(self, state):
+        unset = state.get("device") is None
+        with warnings.catch_warnings():
+            if unset:  # skorch announces the "cpu" that is undone below
+                warnings.simplefilter("ignore", DeviceWarning)
+            super().__setstate__(state)
+        if unset:
+            self.device = None  # any weights were loaded onto the CPU
 
     def fit_step(self, X, y):
         # The first step starts from scratch; later steps continue the
@@ -109,3 +128,10 @@ class StepNeuralNetRegressor(NeuralNetRegressor):
 
     def get_step_patience(self):
         return self.step_patience
+
+    def device_params(self, gpu):
+        """The settings that place this net, given whether a GPU is
+        available (the protocol's optional device method)."""
+        if gpu:
+            return {"device": "cuda"} if self.device is None else {}
+        return {"device": "cpu"} if str(self.device).startswith("cuda") else {}
