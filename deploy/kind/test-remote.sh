@@ -25,14 +25,15 @@ git ls-files -z --cached --others --exclude-standard \
       if [ -e "$f" ]; then printf '%s\0' "$f"; fi
     done | LC_ALL=C sort -zu > "$files"
 ssh "$HOST" mkdir -p "$DIR"
-rsync -a --from0 --files-from="$files" ./ "$HOST:$DIR/"
 # Files uploaded by an earlier run and since deleted here must not be tested.
 # Only those are removed: the host's own files (.venv, kubeconfig) stay.
+# Before the upload, so a file can also give way to a directory of its name.
 rsync -a "$files" "$HOST:$DIR/.uploaded-files.new"
 ssh "$HOST" "cd $(printf %q "$DIR") && touch .uploaded-files \
   && LC_ALL=C comm -z -23 .uploaded-files .uploaded-files.new \
     | xargs -0 -r rm -f -- \
   && mv .uploaded-files.new .uploaded-files"
+rsync -a --from0 --files-from="$files" ./ "$HOST:$DIR/"
 
 ssh -o ServerAliveInterval=30 "$HOST" "DIR=$(printf %q "$DIR") KEEP=${KEEP:-} bash -s" <<'EOF'
 set -euo pipefail
