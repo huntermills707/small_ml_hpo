@@ -81,3 +81,14 @@ def test_readme_concurrency_example_configuration(monkeypatch):
     assert search.max_concurrent_trials == 2
     assert search.resources_per_trial == {"cpu": 1}
     assert search.n_trials == 4
+
+
+def test_readme_gpu_example_configuration():
+    blocks = re.findall(r"```python\n(.*?)```", README.read_text(), re.S)
+    (code,) = [b for b in blocks if '"gpu"' in b]
+    namespace = {"HoldoutSearch": HoldoutSearch, "estimator": None,
+                 "param_distributions": None}
+    exec(compile(code, str(README), "exec"), namespace)
+    search = namespace["search"]
+    search._validate_parameters()
+    assert search._resolved_resources == {"cpu": 2, "gpu": 0.5}

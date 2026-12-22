@@ -734,7 +734,14 @@ def test_invalid_trial_resources_rejected_before_recording(tmp_path):
 
 @pytest.mark.parametrize("resources, match", [
     ({"cpus": 2}, "unknown resource 'cpus'"),
-    ({"gpu": 1}, "only CPU and memory"),
+    ({"gpu": -1}, r"\['gpu'\].*got -1"),
+    ({"gpu": 1.5}, r"\['gpu'\].*got 1.5"),
+    ({"gpu": 0.00001}, r"\['gpu'\].*got 1e-05"),
+    ({"gpu": 0.12345}, r"\['gpu'\].*got 0.12345"),
+    ({"gpu": True}, r"\['gpu'\].*got True"),
+    ({"gpu": "1"}, r"\['gpu'\].*got '1'"),
+    ({"gpu": float("nan")}, r"\['gpu'\].*got nan"),
+    ({"gpu": float("inf")}, r"\['gpu'\].*got inf"),
     ({"cpu": 0}, "at least 1"),
     ({"cpu": 1.5}, "whole number"),
     ({"cpu": True}, "whole number"),
@@ -759,7 +766,8 @@ def test_resources_per_trial_parameter_is_not_mutated(tmp_path):
     search.fit(*make_data())
     assert search.get_params()["resources_per_trial"] == \
         {"cpu": 1, "memory": "1GiB"}
-    assert search._resolved_resources == {"cpu": 1, "memory": 2**30}
+    assert search._resolved_resources == {
+        "cpu": 1, "memory": 2**30, "gpu": 0}
 
 
 def test_ray_address_parameter_kept_and_cloned(tmp_path):

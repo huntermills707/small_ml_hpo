@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import tempfile
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,8 @@ from filelock import FileLock
 from sklearn.base import clone
 from sklearn.pipeline import Pipeline
 
+from hpo_template import tracking
+from hpo_template.devices import NONE, DriverTraining, train_on_driver
 from hpo_template.seeds import OUTCOME_COMPLETED, canonical_config
 from hpo_template.space import config_offender, fill_defaults
 
@@ -313,6 +316,18 @@ def beats(challenger: float, champion: float, margin: float) -> bool:
     return challenger - champion > margin
 
 
+def _train_champion(search: Any, est: Any, train: Any) -> DriverTraining:
+    """Train a champion model on the driver's device (GPU design D7),
+    recording a fallback from an explicit GPU setting on the parent run."""
+    trained = train_on_driver(est, search._device_adapter, train,
+                              "promotion refit")
+    if trained.warning:
+        warnings.warn(trained.warning, UserWarning, stacklevel=2)
+        tracking.add_warning(search._client, search.parent_run_id_,
+                             trained.warning)
+    return trained
+
+
 def _champion_training_length(search: Any, config: dict[str, Any]) -> int | None:
     """Training length for the champion refit (design D8).
 
@@ -334,13 +349,13 @@ def _champion_training_length(search: Any, config: dict[str, Any]) -> int | None
     # is the one the session was fitted with, so a later set_params cannot
     # change it.
     probe = clone(search._promotion_snapshot["estimator"]).set_params(**config)
-    result = probe.fit_steps(
+    trained = _train_champion(search, probe, lambda: probe.fit_steps(
         _take(X, train_idx), _take(y, train_idx),
         _take(X, val_idx), _take(y, val_idx),
         scorer=search.scorer_, max_steps=search._pruning_settings.max_iter,
         on_step=lambda *args: None,
-    )
-    return int(result.best_step)
+    ))
+    return int(trained.result.best_step)
 
 
 def _take(data: Any, idx: Any) -> Any:
@@ -351,16 +366,20 @@ def _take(data: Any, idx: Any) -> Any:
     return np.asarray(data)[idx]
 
 
-def _refit_champion(search: Any, config: dict[str, Any]) -> tuple[Any, int | None]:
-    """Refit the champion's resolved config on the data retained by ``fit``."""
+def _refit_champion(
+    search: Any, config: dict[str, Any]
+) -> tuple[Any, int | None, str]:
+    """Refit the champion's resolved config on the data retained by ``fit``;
+    returns the model, its training length and the device resolved for it."""
     est = clone(search._promotion_snapshot["estimator"]).set_params(**config)
     X, y, _, _ = search._fit_data
     length = _champion_training_length(search, config)
-    if length is not None:
-        est.fit_with_length(X, y, length)
-    else:
-        est.fit(X, y)
-    return est, length
+    trained = _train_champion(
+        search, est,
+        lambda: (est.fit(X, y) if length is None
+                 else est.fit_with_length(X, y, length)),
+    )
+    return est, length, trained.device
 
 
 # --- the promotion step -------------------------------------------------------------
@@ -453,6 +472,7 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
     # The champion this promotion compared against, recorded on the new
     # version: none for a first promotion or a promotion without baseline.
     baseline_version: int | None = None
+    refit_device = NONE  # until a champion is refit
     if champion is None:
         decision = DECISION_FIRST
         winner_config = dict(search._refit_config)
@@ -486,7 +506,8 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
                 .set_params(**filled).get_params(deep=True)
                 if name == "random_state" or name.endswith("__random_state")
             })
-            champion_estimator, champion_length = _refit_champion(search, seeded)
+            champion_estimator, champion_length, refit_device = \
+                _refit_champion(search, seeded)
             champion_test = float(scorer(champion_estimator, X_test, y_test))
             if champion_test != champion_test:
                 raise ValueError(
@@ -628,6 +649,12 @@ def promote_search(client: Any, search: Any, X_test: Any, y_test: Any,
                    "null" if champion_test is None else champion_test)
     log_param_once("promotion_margin", margin)
     log_param_once("champion_version", version)
+    # Not log_param_once: a retry from a driver with other hardware is not
+    # stale, so the first attempt's device is kept.
+    if "promotion_refit_device" not in client.get_run(
+            search.parent_run_id_).data.params:
+        client.log_param(search.parent_run_id_, "promotion_refit_device",
+                         refit_device)
     client.set_registered_model_alias(model_name, CHAMPION_ALIAS, version)
 
     return PromotionOutcome(

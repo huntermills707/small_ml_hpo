@@ -55,6 +55,40 @@ STEP_ADAPTER_TAG = "hpo.step_adapter"
 THREADS_TAG = "hpo.threads"
 THREAD_WARNING_TAG = "hpo.thread_warning"
 
+# Per-trial effective devices (JSON by library, or "unknown" for a trial that
+# never reported) and the reserved-but-unused-GPU warning.
+DEVICES_TAG = "hpo.devices"
+DEVICE_WARNING_TAG = "hpo.device_warning"
+
+
+def device_tags(devices: dict[str, str] | None,
+                trial_gpus: float) -> dict[str, str]:
+    """Child-run tags for one trial's effective devices (design D9).
+
+    A trial that reserved a GPU, trained at least one library on CPU and
+    none on a GPU gets a warning; it continues either way.
+    """
+    if devices is None:
+        return {DEVICES_TAG: "unknown"}
+    tags = {DEVICES_TAG: json.dumps(devices, sort_keys=True)}
+    used = set(devices.values())
+    if trial_gpus > 0 and "cpu" in used and "cuda" not in used:
+        libraries = ", ".join(sorted(
+            name for name, device in devices.items() if device == "cpu"))
+        tags[DEVICE_WARNING_TAG] = (
+            f"the trial reserved {trial_gpus:g} GPU(s) but trained on CPU "
+            f"({libraries})"
+        )
+    return tags
+
+
+def add_warning(client: Any, run_id: str, message: str) -> None:
+    """Append a warning to the parent run's warning tag (once)."""
+    existing = client.get_run(run_id).data.tags.get(WARNING_TAG)
+    recorded = existing.split(" | ") if existing else []
+    if message not in recorded:
+        client.set_tag(run_id, WARNING_TAG, " | ".join([*recorded, message]))
+
 
 def thread_tags(snapshot: dict[str, Any],
                 trial_cpus: int | None) -> dict[str, str]:
@@ -513,9 +547,10 @@ def tag_child_runs(
     max_iter: int | None,
     provenance_by_trial: dict[str, dict[str, Any]] | None = None,
     trial_cpus: int | None = None,
+    trial_gpus: float = 0,
 ) -> None:
-    """Record each trial's outcome, training length and effective threads
-    on its child run.
+    """Record each trial's outcome, training length, effective threads and
+    effective devices on its child run.
 
     Seed trials also record their provenance (parent session, source trial,
     percentile, effective score) on the child run, per the
@@ -554,6 +589,9 @@ def tag_child_runs(
         if snapshot:
             for name, value in thread_tags(snapshot, trial_cpus).items():
                 client.set_tag(run.info.run_id, name, value)
+        for name, value in device_tags(record.latest_devices(),
+                                       trial_gpus).items():
+            client.set_tag(run.info.run_id, name, value)
         if provenance_by_trial:
             provenance = provenance_by_trial.get(str(record.trial_id))
             if provenance:

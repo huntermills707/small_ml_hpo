@@ -356,3 +356,46 @@ def test_trials_spread_across_two_simulated_nodes(tmp_path):
     finally:
         ray.shutdown()
         simulated.shutdown()
+
+
+# --- GPU feasibility (add-gpu-trial-support, design D2) -----------------------------
+
+
+def _gpu_node(cpu, gpu=None):
+    resources = {"CPU": cpu, "memory": 64 * 10**9}
+    if gpu is not None:
+        resources["GPU"] = gpu
+    return {"Alive": True, "Resources": resources}
+
+
+def test_check_feasible_gpu_requested_without_any_gpu(monkeypatch):
+    monkeypatch.setattr(ray, "nodes", lambda: [_gpu_node(8), _gpu_node(4)])
+    with pytest.raises(ValueError) as exc:
+        cluster.check_feasible({"cpu": 1, "gpu": 1})
+    assert "1 GPU(s)" in str(exc.value)
+    assert "most GPUs is 0;" in str(exc.value)
+
+
+def test_check_feasible_gpus_and_cpus_on_different_nodes(monkeypatch):
+    monkeypatch.setattr(ray, "nodes", lambda: [_gpu_node(16), _gpu_node(4, 2)])
+    with pytest.raises(ValueError) as exc:
+        cluster.check_feasible({"cpu": 8, "gpu": 1})
+    assert "no alive node has them all" in str(exc.value)
+    assert "most CPUs on any node is 16," in str(exc.value)
+    assert "most GPUs is 2;" in str(exc.value)
+    with pytest.raises(ValueError, match="most GPUs is 2;"):
+        cluster.check_feasible({"cpu": 1, "gpu": 10**1000})
+    cluster.check_feasible({"cpu": 4, "gpu": 2})
+    cluster.check_feasible({"cpu": 4, "gpu": 0.4})
+
+
+def test_check_feasible_cpu_only_message_is_unchanged(monkeypatch):
+    monkeypatch.setattr(ray, "nodes", lambda: [_gpu_node(8, 2)])
+    with pytest.raises(ValueError) as exc:
+        cluster.check_feasible({"cpu": 16, "gpu": 0})
+    assert str(exc.value) == (
+        "resources_per_trial requests 16 CPU(s) and 0 bytes of memory per "
+        "trial, but no alive node has both: the most CPUs on any node is 8 "
+        "and the most memory is 64000000000 bytes; lower the request or add "
+        "a node that can fit one trial"
+    )

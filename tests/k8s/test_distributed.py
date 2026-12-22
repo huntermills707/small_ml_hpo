@@ -122,8 +122,9 @@ def test_session_runs_distributed(walkthrough_namespace, submit_module,
     } - {None, "unknown"}
     assert len(node_ids) == 2
 
-    # no shared-storage warning on the parent run
-    assert "hpo.warning" not in parent.data.tags
+    # no shared-storage warning on the parent run (the tag also carries
+    # others: this session's step budget is below the declared length)
+    assert "local storage" not in parent.data.tags.get("hpo.warning", "")
 
     # every trial of this session synced its trial directory to the object
     # store (listed from the host): a child run is named str(trial), which

@@ -192,7 +192,12 @@ adapter*, matched in a fixed order:
    `fit_step(X, y)` (required; one step per call, starting from scratch on
    the first call), plus `get_step_limit()` and `get_step_patience()`
    (optional; the declared length and patience, used exactly like the
-   boosting libraries' `n_estimators` and early stopping);
+   boosting libraries' `n_estimators` and early stopping) and
+   `device_params(gpu)` (optional; the parameter settings that place the
+   estimator, given whether a GPU is available — called only in sessions
+   that reserve GPUs). After a refit the model is moved to the CPU and its
+   configured device restored, so `predict` should move inputs to where the
+   model is, not to the configured device;
 3. the built-in LightGBM adapter and, with the `xgboost` extra
    (`uv sync --extra xgboost` / `pip install 'hpo-template[xgboost]'`), the
    XGBoost adapter — one step per boosting round, patience from
@@ -290,6 +295,9 @@ wrapper satisfy the protocol with one epoch per step:
   cannot survive one-epoch steps and a stepped fit would follow a
   different schedule than a plain fit. Epoch-counted schedulers
   (`StepLR`, ...) are unaffected.
+- the skorch recipe leaves `device` unset (`None`) rather than skorch's
+  `"cpu"`: it trains on CPU by default and on the GPU in trials that
+  reserve one.
 - run Keras on the torch or JAX backend (`KERAS_BACKEND=torch`): the
   recipe sets `fit__shuffle=False` (Keras reseeds its per-epoch shuffle on
   every `fit` call, so with shuffling on, N single-epoch steps are not
@@ -525,8 +533,9 @@ them:
 
 - `max_concurrent_trials` (default 4): how many trials run at once.
 - `resources_per_trial`: what each trial reserves while it runs —
-  `{"cpu": m, "memory": k}` with a whole-number `cpu` ≥ 1 and `memory` in
-  bytes or as a size string (`"4GB"`, `"4GiB"`). The default reserves 1 CPU.
+  `{"cpu": m, "memory": k, "gpu": g}` with a whole-number `cpu` ≥ 1,
+  `memory` in bytes or as a size string (`"4GB"`, `"4GiB"`), and `gpu` as
+  described under "GPUs" below. The default reserves 1 CPU and no GPU.
   Each trial runs entirely on one machine; concurrent trials go to whichever
   nodes have room.
 - `ray_address`: which Ray instance trials run on (see below).
@@ -551,6 +560,54 @@ trial's reservation; a request no node can satisfy fails instead of waiting
 forever. The parent run records the concurrency, the resolved per-trial
 resources, and the cluster address actually connected to; each child run
 records the ID of the node its trial ran on.
+
+**GPUs.** Trials run on CPU unless you opt in, even on a machine with GPUs:
+
+```python
+search = HoldoutSearch(
+    estimator,
+    param_distributions,
+    max_concurrent_trials=4,
+    resources_per_trial={"cpu": 2, "gpu": 0.5},   # two trials per GPU
+)
+```
+
+`gpu` is 0, a fraction from 0.0001 up to (not including) 1 with at most
+four decimals, or a whole number. If no alive node has the GPUs, `fit` fails
+before anything is recorded. What to know:
+
+- **Each trial sees only its own GPUs**, and a trial that reserves none sees
+  none. A GPU device setting on the estimator, in the search space or in
+  `param_defaults` (XGBoost's or the skorch recipe's `device="cuda"`,
+  LightGBM's `device_type="gpu"`) without a `gpu` reservation fails `fit`.
+- **An unset device is resolved to the GPU** for XGBoost, the skorch recipe
+  and any estimator with a `device_params` method (see "Step adapters"), on
+  the trial's internal clone only. Keras uses the GPU it sees. An explicit
+  setting such as `device="cpu"` wins; an ordinal such as `cuda:1` counts
+  the trial's own GPUs, not the machine's. LightGBM trains on CPU, and a
+  model never spreads over several GPUs.
+- **Sharing a GPU does not isolate memory.** A fraction only decides how many
+  trials Ray places on a GPU, so trials can run each other out of memory;
+  the share is yours to judge. torch keeps freed memory cached; JAX
+  preallocates about 75% of the GPU unless
+  `XLA_PYTHON_CLIENT_PREALLOCATE=false`.
+- **The cluster must provide the GPUs**: nodes that advertise them to Ray
+  (automatic with `ray start`), NVIDIA drivers, and CUDA builds of the
+  libraries on every worker. The `torch` extra here installs CPU wheels;
+  `torch-cuda` installs CUDA ones instead (the two cannot be combined).
+- **Check where trials trained.** Each child run records its devices in the
+  `hpo.devices` tag, with an `hpo.device_warning` tag when a trial reserved a
+  GPU but trained on CPU.
+- **Models trained on the driver** (the best-estimator refit and `promote`'s
+  refits) use a GPU when the driver sees one and CPU otherwise, replacing an
+  explicit GPU setting with a warning. This covers the estimators whose
+  device is resolved, as above; others train on the driver exactly as
+  configured. The parent run records which as
+  `refit_device` and `promotion_refit_device` (`cuda`, `cpu`, or `none` when
+  nothing was resolved). GPU and CPU training can differ slightly through
+  rounding. Parameters and the registered config never change, but the device
+  a fitted model's weights are on is unspecified: convert the artifact (to
+  ONNX, for example) for deployment.
 
 **Joining a cluster.** Start Ray on each machine (`ray start --head` on one,
 `ray start --address=<head>:6379` on the others), then either pass
@@ -758,6 +815,35 @@ when the environment is not up (with `K8S_REQUIRE_ENVIRONMENT=1` they fail
 instead). `.github/workflows/k8s.yml` runs them, in that strict mode, on a
 manually triggered GitHub Actions job.
 
+**GPU trials on Kubernetes.** On a Linux machine with NVIDIA GPUs,
+`deploy/kind/up.sh --gpu` brings up the same environment with the GPUs
+schedulable (`nvidia.com/gpu`, through NVIDIA's device plugin) and CUDA
+builds in the project image. Each worker pod reserves whole GPUs, KubeRay
+advertises them to Ray, and `resources_per_trial` divides them among trials.
+The `k8s` suite then also runs `tests/k8s/test_gpu_cluster.py`: whole-GPU
+XGBoost and skorch trials and half-GPU XGBoost trials on two GPU workers,
+with the refits on a head that has no GPU. It needs two GPUs and is skipped
+without them (with `K8S_REQUIRE_GPU=1` it fails instead). Allow about 80 GB
+of free disk.
+
+The host needs the NVIDIA driver and Container Toolkit, and this one-time
+setup, since a kind node can only get GPUs through Docker's default runtime:
+
+```bash
+sudo nvidia-ctk runtime configure --runtime=docker --set-as-default
+sudo nvidia-ctk config --in-place \
+  --set accept-nvidia-visible-devices-as-volume-mounts=true
+sudo systemctl restart docker    # restarts running containers
+```
+
+GitHub's free runners have no GPU, so run these before pushing. From any
+machine that can `ssh` to a GPU host, this copies the working tree there,
+runs the `gpu` and `k8s` tests, and removes the cluster:
+
+```bash
+deploy/kind/test-remote.sh user@gpu-host    # KEEP=1 leaves the cluster up
+```
+
 ### Swapping platforms
 
 Nothing above is specific to kind:
@@ -828,11 +914,14 @@ stores written by the old template:
 ```bash
 uv sync
 uv run pytest                 # fast tests only (seconds, no Ray searches)
-uv run pytest -m "not k8s"    # everything CI runs, slow integration tests included
+uv run pytest -m "not k8s and not gpu"    # everything CI runs, slow integration tests included
+uv run pytest -m gpu          # real-device tests, on a machine with an NVIDIA GPU
+deploy/kind/test-remote.sh user@gpu-host  # gpu and k8s tests on a remote GPU host
 ```
 
 Tests that run real Ray Tune searches, demo sessions or a simulated cluster
-are marked `slow` and skipped by a plain `uv run pytest`.
+are marked `slow` and skipped by a plain `uv run pytest`. The `gpu` tests
+need CUDA builds: `uv sync --extra torch-cuda --extra xgboost --extra keras`.
 
 The demo tests use the cached dataset in `demo/data/` when it exists and
 download it otherwise. On a clean checkout with no network they are skipped,

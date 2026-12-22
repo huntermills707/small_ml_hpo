@@ -27,6 +27,8 @@ from ray import tune
 from sklearn.base import clone
 from threadpoolctl import threadpool_limits
 
+from hpo_template.devices import device_snapshot, final_estimator
+
 
 def _take(data: Any, idx: Any) -> Any:
     if data is None:
@@ -153,6 +155,7 @@ def run_trial(
     return_train_score: bool = False,
     error_score: Any = np.nan,
     trial_cpus: int = 1,
+    trial_gpus: float = 0,
 ) -> None:
     """Ray Tune trainable for one trial (design D3).
 
@@ -165,6 +168,10 @@ def run_trial(
     thread pools at import (torch reads ``OMP_NUM_THREADS``) come up
     inside the reservation. ``step_adapter`` is the adapter the driver
     resolved at ``fit``; trials never consult a worker-side registry.
+
+    ``CUDA_VISIBLE_DEVICES`` is set at the same point to exactly the GPUs
+    Ray assigned to this trial (empty when it reserved none): Ray leaves it
+    alone for zero-GPU tasks, and a cluster can stop Ray setting it at all.
     """
     import os
 
@@ -185,6 +192,9 @@ def run_trial(
     # import) are loaded: size the standard native pools to the reservation.
     for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ[var] = str(trial_cpus)
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(
+        ray.get_runtime_context().get_accelerator_ids()["GPU"]
+    )
     est = cloudpickle.loads(estimator)
     scorer = cloudpickle.loads(scorer)
     step_adapter = (cloudpickle.loads(step_adapter)
@@ -192,8 +202,15 @@ def run_trial(
     est = clone(est).set_params(**config)
     _resolve_trial_thread_settings(est, trial_cpus)
     if step_adapter is not None:
-        final = est.steps[-1][1] if hasattr(est, "steps") else est
-        step_adapter.prepare_trial(final, {"cpu": trial_cpus})
+        final = final_estimator(est)
+        step_adapter.prepare_trial(final, {"cpu": trial_cpus,
+                                           "gpu": trial_gpus})
+        if trial_gpus > 0:
+            # Parameters, not placement: they survive the clones made below
+            # (one per fold, or the step-wise path's fresh final).
+            settings = step_adapter.resolve_device(final, True)
+            if settings:
+                final.set_params(**settings)
     with threadpool_limits(limits=trial_cpus):
         if stepwise:
             _run_stepwise(est, X, y, folds[0], scorer, max_iter, error_score,
@@ -231,6 +248,7 @@ def _run_single_fit(est: Any, X: Any, y: Any, folds: list, scorer: Any,
         "split_scores": split_scores,
         "outcome": "failed" if np.isnan(mean_score) else "completed",
         "node_id": node_id,
+        "devices": device_snapshot(fold_est),
     }
     if return_train_score:
         report["mean_train_score"] = float(np.mean(split_train))
@@ -246,7 +264,11 @@ def _run_stepwise(est: Any, X: Any, y: Any, fold: Any, scorer: Any,
         "steps": 0,
         "best_step": 0,
         "best_score": float("-inf"),
+        "model": None,  # the library's in-training model, where it has one
     }
+
+    def on_model(model: Any) -> None:
+        state["model"] = model
 
     def on_step(step: int, score: float, best_step: int) -> None:
         if score > state["best_score"]:
@@ -258,14 +280,15 @@ def _run_stepwise(est: Any, X: Any, y: Any, fold: Any, scorer: Any,
         # what the driver keeps as the trial's final score.
         report_score = state["best_score"] if step >= max_iter else score
         _report({"score": report_score, "steps": step,
-                 "best_step": best_step, "node_id": node_id})
+                 "best_step": best_step, "node_id": node_id,
+                 "devices": device_snapshot(est, state["model"])})
 
     try:
         result = est.fit_steps(
             _take(X, train_idx), _take(y, train_idx),
             _take(X, val_idx), _take(y, val_idx),
             scorer=scorer, max_steps=max_iter, on_step=on_step,
-            adapter=step_adapter,
+            adapter=step_adapter, on_model=on_model,
         )
     except SystemExit:
         # ASHA stopped this trial inside tune.report; the session is already
@@ -307,6 +330,7 @@ def _run_stepwise(est: Any, X: Any, y: Any, fold: Any, scorer: Any,
             "best_step": 0,
             "outcome": "failed",
             "node_id": node_id,
+            "devices": device_snapshot(est, state["model"]),
         })
         return
     _report({
@@ -315,4 +339,5 @@ def _run_stepwise(est: Any, X: Any, y: Any, fold: Any, scorer: Any,
         "best_step": result.best_step,
         "outcome": "completed",
         "node_id": node_id,
+        "devices": device_snapshot(est, state["model"]),
     })

@@ -33,6 +33,8 @@ RAY_VERSION = "2.60.1"
 TTL_SECONDS = 900  # long enough for tests to read status and logs
 OBJECT_STORE_MEMORY = 536870912  # 512MiB per Ray node
 SHM_SIZE = "768Mi"
+WORKER_MEMORY = "3Gi"
+GPU_WORKER_MEMORY = "6Gi"  # each process using CUDA holds a few GB itself
 
 RAYJOB_TEMPLATE = """\
 apiVersion: ray.io/v1
@@ -114,8 +116,8 @@ spec:
                 memory: 1Gi
               limits:
                 cpu: "2"
-                memory: 3Gi
-            volumeMounts:
+                memory: {worker_memory}
+{worker_gpu}            volumeMounts:
             - name: dshm
               mountPath: /dev/shm
           volumes:
@@ -168,10 +170,13 @@ def build_entrypoint(session: int, namespace: str, *,
 
 def render_rayjob(name: str, entrypoint: str, *,
                   head_configmap: str | None = None,
-                  head_configmap_mount: str = "/app/tests/k8s") -> str:
+                  head_configmap_mount: str = "/app/tests/k8s",
+                  gpus_per_worker: int = 0) -> str:
     """The RayJob manifest. ``head_configmap`` mounts a ConfigMap into the
     head pod (where the job's driver runs), so test entrypoint scripts can
-    be shipped without baking them into the image."""
+    be shipped without baking them into the image. ``gpus_per_worker``
+    reserves whole GPUs for each worker pod (``up.sh --gpu``); KubeRay
+    advertises them to Ray from the pod's limits, and the head gets none."""
     if head_configmap:
         head_cm_mount = (
             "            - name: head-configmap\n"
@@ -195,17 +200,22 @@ def render_rayjob(name: str, entrypoint: str, *,
         image=PROJECT_IMAGE,
         osm=OBJECT_STORE_MEMORY,
         shm=SHM_SIZE,
+        worker_memory=GPU_WORKER_MEMORY if gpus_per_worker else WORKER_MEMORY,
+        worker_gpu=(f"                nvidia.com/gpu: {gpus_per_worker}\n"
+                    if gpus_per_worker else ""),
         head_cm_mount=head_cm_mount,
         head_cm_volume=head_cm_volume,
     )
 
 
 def apply(name: str, entrypoint: str, *,
-          head_configmap: str | None = None) -> None:
+          head_configmap: str | None = None,
+          gpus_per_worker: int = 0) -> None:
     """Render and apply the RayJob (it starts running)."""
     kubectl("apply", "-f", "-",
             input_text=render_rayjob(name, entrypoint,
-                                     head_configmap=head_configmap))
+                                     head_configmap=head_configmap,
+                                     gpus_per_worker=gpus_per_worker))
 
 
 def wait(name: str, *, timeout: float = 1800, poll: float = 5.0) -> dict:

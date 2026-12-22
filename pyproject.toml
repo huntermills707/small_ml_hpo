@@ -34,21 +34,42 @@ torch = [
     "torch",
     "skorch",
 ]
+# The same libraries as `torch`, with torch from a CUDA index: for the GPU
+# test host (pytest -m gpu). Mutually exclusive with `torch`.
+torch-cuda = [
+    "torch",
+    "skorch",
+]
 keras = [
     "keras>=3",
     "scikeras",
 ]
 
+[tool.uv]
+# One lockfile pins both torch builds; an environment holds only one.
+conflicts = [
+    [
+        { extra = "torch" },
+        { extra = "torch-cuda" },
+    ],
+]
+
 [tool.uv.sources]
-# The torch extra pulls CPU-only wheels; the index is explicit so core
-# resolution never sees it, and the GPU index swap lives in a later change.
+# The torch extra pulls CPU-only wheels and torch-cuda CUDA ones; both
+# indexes are explicit so core resolution never sees them.
 torch = [
-    { index = "pytorch-cpu" },
+    { index = "pytorch-cpu", extra = "torch" },
+    { index = "pytorch-cu132", extra = "torch-cuda" },
 ]
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
 [dependency-groups]
@@ -66,12 +87,13 @@ packages = ["src/hpo_template"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # Fast by default: plain `pytest` skips real Ray/MLflow integration runs.
-# `pytest -m "not k8s"` runs everything CI runs; `pytest -m k8s` the kind
-# suite. A later -m on the command line replaces this one.
-addopts = ["-m", "not slow and not k8s"]
+# `pytest -m "not k8s and not gpu"` runs everything CI runs; `pytest -m k8s`
+# the kind suite; `pytest -m gpu` the real-device suite on a GPU host. A later -m on the command line replaces this one.
+addopts = ["-m", "not slow and not k8s and not gpu"]
 # keep tmp_path dirs only for failed tests (passing runs leave nothing behind)
 tmp_path_retention_policy = "failed"
 markers = [
     "slow: runs real Ray Tune searches, demo sessions or a simulated cluster; excluded by default, run in CI",
     "k8s: tests that need the local kind environment (deploy/kind/up.sh); skipped when it is unreachable",
+    "gpu: tests that need a real CUDA device; skipped per library when it cannot use one",
 ]
