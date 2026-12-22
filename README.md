@@ -815,6 +815,35 @@ when the environment is not up (with `K8S_REQUIRE_ENVIRONMENT=1` they fail
 instead). `.github/workflows/k8s.yml` runs them, in that strict mode, on a
 manually triggered GitHub Actions job.
 
+**GPU trials on Kubernetes.** On a Linux machine with NVIDIA GPUs,
+`deploy/kind/up.sh --gpu` brings up the same environment with the GPUs
+schedulable (`nvidia.com/gpu`, through NVIDIA's device plugin) and CUDA
+builds in the project image. Each worker pod reserves whole GPUs, KubeRay
+advertises them to Ray, and `resources_per_trial` divides them among trials.
+The `k8s` suite then also runs `tests/k8s/test_gpu_cluster.py`: whole-GPU
+XGBoost and skorch trials and half-GPU XGBoost trials on two GPU workers,
+with the refits on a head that has no GPU. It needs two GPUs and is skipped
+without them (with `K8S_REQUIRE_GPU=1` it fails instead). Allow about 80 GB
+of free disk.
+
+The host needs the NVIDIA driver and Container Toolkit, and this one-time
+setup, since a kind node can only get GPUs through Docker's default runtime:
+
+```bash
+sudo nvidia-ctk runtime configure --runtime=docker --set-as-default
+sudo nvidia-ctk config --in-place \
+  --set accept-nvidia-visible-devices-as-volume-mounts=true
+sudo systemctl restart docker    # restarts running containers
+```
+
+GitHub's free runners have no GPU, so run these before pushing. From any
+machine that can `ssh` to a GPU host, this copies the working tree there,
+runs the `gpu` and `k8s` tests, and removes the cluster:
+
+```bash
+deploy/kind/test-remote.sh user@gpu-host    # KEEP=1 leaves the cluster up
+```
+
 ### Swapping platforms
 
 Nothing above is specific to kind:
@@ -887,6 +916,7 @@ uv sync
 uv run pytest                 # fast tests only (seconds, no Ray searches)
 uv run pytest -m "not k8s and not gpu"    # everything CI runs, slow integration tests included
 uv run pytest -m gpu          # real-device tests, on a machine with an NVIDIA GPU
+deploy/kind/test-remote.sh user@gpu-host  # gpu and k8s tests on a remote GPU host
 ```
 
 Tests that run real Ray Tune searches, demo sessions or a simulated cluster

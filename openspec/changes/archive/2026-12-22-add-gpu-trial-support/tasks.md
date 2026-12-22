@@ -44,6 +44,12 @@
 - [x] 6.4 Add `gpu`-marked driver tests: from a driver that sees a GPU, `predict`, `score` and `promote` succeed after GPU refits of the skorch recipe and of XGBoost, with params unchanged. From a subprocess driver with `CUDA_VISIBLE_DEVICES=""` connected to the running cluster, the refits and the length probe train on CPU and `refit_device` records `cpu`. Verify by running `pytest -m gpu` on the GPU host and pasting the passing output into the PR description
 - [x] 6.5 Run plain `pytest` and `pytest -m "not k8s"` on a CPU-only machine. Verify that both pass, with searches without `gpu` showing only the migration changes listed in design.md
 
+## 7. GPU trials on Kubernetes
+
+- [x] 7.1 Add `deploy/kind/up.sh --gpu`: GPUs passed to the kind node, the NVIDIA runtime and device plugin in the cluster, CUDA extras in the project image. Verify on the GPU host that the node advertises `nvidia.com/gpu: 2`
+- [x] 7.2 Add a `k8s` test running XGBoost and skorch trials on whole GPUs and XGBoost trials on half GPUs, on two GPU workers and a head without a GPU. Verify that every child run records `cuda`, that both workers were used and that `refit_device` is `cpu`
+- [ ] 7.3 Add `deploy/kind/test-remote.sh`. Verify that one run passes the `gpu` and `k8s` suites on the GPU host and removes the cluster
+
 ## Workflow follow-up
 
-- Archive the change after the `gpu`-marked suite has passed on the GPU host and the PR is merged.
+- Archive the change after the `gpu` and `k8s` suites have passed on the GPU host.

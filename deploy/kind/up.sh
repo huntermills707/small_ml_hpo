@@ -4,15 +4,29 @@
 # server, plus the buckets the profiles name. Safe to run again while the
 # environment exists. Prints profile paths and component versions only —
 # never credential values.
+#
+#   up.sh          CPU environment
+#   up.sh --gpu    the same, with the host's NVIDIA GPUs schedulable
+#                  (nvidia.com/gpu) and CUDA builds in the project image; the
+#                  host's one-time setup is in the README
 set -euo pipefail
 
+GPU=0
+case "${1:-}" in
+  "") ;;
+  --gpu) GPU=1 ;;
+  *) echo "usage: $0 [--gpu]" >&2; exit 2 ;;
+esac
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CLUSTER=hpo
 NAMESPACE=hpo
 KUBERAY_CHART_VERSION=1.6.2
 PROJECT_IMAGE=hpo-template:local
 MLFLOW_IMAGE=hpo-mlflow-server:local
-
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+NVIDIA_TOOLKIT_VERSION=1.20.3-1
+DEVICE_PLUGIN_CHART_VERSION=0.20.2
+NODE="$CLUSTER-control-plane"
 PROFILE="$ROOT/deploy/profiles/kind.cluster.env"
 
 for tool in docker kind kubectl helm python3 sha256sum base64; do
@@ -20,12 +34,97 @@ for tool in docker kind kubectl helm python3 sha256sum base64; do
     || { echo "missing required tool: $tool" >&2; exit 1; }
 done
 
+node_has_gpus() {
+  docker inspect -f '{{json .Mounts}}' "$NODE" 2>/dev/null \
+    | grep -q nvidia-container-devices
+}
+# An environment brought up with GPUs keeps them on a plain re-run.
+if node_has_gpus; then GPU=1; fi
+
+KIND_CONFIG="$ROOT/deploy/kind/kind-config.yaml"
+PROJECT_EXTRAS="--extra s3"
+PROJECT_OUTPUT=()
+if [ "$GPU" = 1 ]; then
+  KIND_CONFIG="$ROOT/deploy/kind/kind-config-gpu.yaml"
+  PROJECT_EXTRAS="--extra s3 --extra torch-cuda --extra xgboost"
+  # The CUDA libraries are one 13 GB layer: the default gzip, on one core,
+  # takes over 15 minutes.
+  PROJECT_OUTPUT=(--output
+    "type=image,name=$PROJECT_IMAGE,compression=zstd,compression-level=1")
+fi
+
 echo "==> kind cluster '$CLUSTER'"
 if ! kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
   kind create cluster --name "$CLUSTER" \
-    --config "$ROOT/deploy/kind/kind-config.yaml"
+    --config "$KIND_CONFIG"
+elif [ "$GPU" = 1 ] && ! node_has_gpus; then
+  echo "error: the running environment was created without --gpu, and a" \
+    "node cannot be given GPUs afterwards." >&2
+  echo "Recreate it: deploy/kind/down.sh && deploy/kind/up.sh --gpu" >&2
+  exit 1
 fi
-kubectl config use-context "kind-$CLUSTER" >/dev/null
+# Also restores the context when this kubeconfig does not have it.
+kind export kubeconfig --name "$CLUSTER" -q
+
+if [ "$GPU" = 1 ]; then
+  echo "==> GPUs (toolkit $NVIDIA_TOOLKIT_VERSION," \
+    "device plugin chart $DEVICE_PLUGIN_CHART_VERSION)"
+  if ! docker exec "$NODE" nvidia-smi -L >/dev/null 2>&1; then
+    echo "error: the kind node sees no GPU; do the host's one-time setup" \
+      "(README, GPU trials on Kubernetes), then deploy/kind/down.sh and" \
+      "this command again." >&2
+    exit 1
+  fi
+  # The node's own containerd needs the NVIDIA runtime to pass GPUs on to
+  # pods. Restarting containerd leaves running pods alone.
+  docker exec -i -e VERSION="$NVIDIA_TOOLKIT_VERSION" "$NODE" \
+    bash -euo pipefail -s >/dev/null <<'EOF'
+if ! command -v nvidia-ctk >/dev/null; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends gpg curl ca-certificates
+  curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
+    | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit.gpg
+  echo "deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit.gpg]" \
+    "https://nvidia.github.io/libnvidia-container/stable/deb/\$(ARCH) /" \
+    > /etc/apt/sources.list.d/nvidia-container-toolkit.list
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends \
+    "nvidia-container-toolkit=$VERSION" \
+    "nvidia-container-toolkit-base=$VERSION" \
+    "libnvidia-container-tools=$VERSION" "libnvidia-container1=$VERSION"
+fi
+if ! grep -rqs nvidia-container-runtime /etc/containerd; then
+  nvidia-ctk runtime configure --runtime=containerd --set-as-default
+  systemctl restart containerd
+fi
+# The host's runtime masks files here for the node's own use, which stops
+# the runtime inside the node from preparing a container's.
+awk '$2 ~ "^/proc/driver/nvidia" {print $2}' /proc/mounts | sort -r \
+  | xargs -r -n1 umount
+EOF
+  helm repo add nvdp https://nvidia.github.io/k8s-device-plugin >/dev/null
+  helm repo update nvdp >/dev/null
+  # affinity=null: the chart otherwise waits for node labels that only
+  # NVIDIA's feature discovery sets.
+  helm upgrade --install nvidia-device-plugin nvdp/nvidia-device-plugin \
+    --version "$DEVICE_PLUGIN_CHART_VERSION" \
+    --namespace nvidia-device-plugin --create-namespace \
+    --set-json affinity=null --wait >/dev/null
+  gpus=0
+  for _ in $(seq 60); do
+    gpus="$(kubectl get node "$NODE" \
+      -o jsonpath='{.status.allocatable.nvidia\.com/gpu}')"
+    [ "${gpus:-0}" -gt 0 ] && break
+    sleep 2
+  done
+  if [ "${gpus:-0}" -eq 0 ]; then
+    echo "error: the node advertises no nvidia.com/gpu; see kubectl -n" \
+      "nvidia-device-plugin logs ds/nvidia-device-plugin" >&2
+    exit 1
+  fi
+  echo "    $gpus GPU(s) schedulable"
+fi
 
 echo "==> KubeRay operator (chart $KUBERAY_CHART_VERSION)"
 helm repo add kuberay https://ray-project.github.io/kuberay-helm/ >/dev/null
@@ -36,6 +135,7 @@ helm upgrade --install kuberay-operator kuberay/kuberay-operator \
 
 echo "==> images"
 docker build -q -f "$ROOT/deploy/image/Dockerfile" \
+  --build-arg EXTRAS="$PROJECT_EXTRAS" "${PROJECT_OUTPUT[@]}" \
   -t "$PROJECT_IMAGE" "$ROOT" >/dev/null
 docker build -q -f "$ROOT/deploy/image/Dockerfile.mlflow" \
   -t "$MLFLOW_IMAGE" "$ROOT" >/dev/null

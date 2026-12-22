@@ -56,13 +56,13 @@ None.
   - Fake-GPU Ray tests marked `slow`.
   - A new `gpu` marker for real-device tests on a bare-metal GPU host, excluded by default and from GitHub-hosted CI.
   - Existing tests that expect `gpu` to be rejected flip.
+  - The kind/KubeRay environment gains an opt-in GPU mode (`deploy/kind/up.sh --gpu`) with a `k8s` test of GPU trials on worker pods, and `deploy/kind/test-remote.sh` runs the `gpu` and `k8s` tests on a remote GPU host.
 - **Dependencies:**
   - No new required dependencies.
   - A new optional `torch-cuda` extra with its own PyTorch CUDA index, declared as conflicting with `torch` in uv.
   - GPU builds on a user's workers remain the cluster's responsibility.
 - **Out of scope:**
   - LightGBM GPU training.
-  - GPU nodes in the kind/KubeRay test environment.
   - Configuring cluster GPU resources.
   - Capping GPU memory per trial.
   - Remote GPU refits.
