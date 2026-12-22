@@ -238,8 +238,10 @@ def test_skorch_recipe_device_stays_unset_through_pickling():
 @pytest.mark.parametrize("gpu, estimator, expected", [
     (1, XGBRegressor(), "xgboost"),
     (1, Pipeline([("model", DeviceNet())]), "step-protocol"),
+    (1, pipe(Pipeline([("model", XGBRegressor())])), "xgboost"),
     (1, Ridge(), None),
     (0, XGBRegressor(), None),
+    (0, pipe(Pipeline([("model", XGBRegressor())])), None),
 ])
 def test_step_adapter_matched_for_every_final_in_gpu_sessions(
         tmp_path, monkeypatch, gpu, estimator, expected):
@@ -372,6 +374,21 @@ def test_driver_training_keeps_xgboost_params_and_predicts(
         assert "device='cuda'" in trained.warning
     else:
         assert trained.warning is None
+
+
+def test_driver_training_reaches_a_nested_final_estimator(monkeypatch):
+    monkeypatch.setattr(devices, "driver_device", lambda *_: "cpu")
+    X, y = make_tiny_xy()
+    final = XGBRegressor(n_estimators=3, device="cuda")
+    est = pipe(Pipeline([("scale", StandardScaler()), ("model", final)]))
+    assert devices.final_estimator(est) is final
+    trained = devices.train_on_driver(
+        est, stepwise.resolve_step_adapter(final), lambda: est.fit(X, y),
+        "refit")
+    assert trained.device == "cpu" and trained.warning
+    assert final.device == "cuda"
+    assert devices.device_snapshot(est) == {"xgboost": "cpu"}
+    est.predict(X)
 
 
 def test_driver_training_without_an_adapter_resolves_nothing(monkeypatch):

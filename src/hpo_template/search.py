@@ -390,9 +390,10 @@ class _BaseSearch(MetaEstimatorMixin, BaseEstimator):
         resolve = getattr(self.estimator, "resolve_step_adapter", None)
         if callable(resolve):
             step_adapter = resolve()
-        elif gpu_session:
+        if step_adapter is None and gpu_session:
             # Every final estimator gets device resolution (GPU design D5),
-            # not only StepwisePipeline's; no match simply means none.
+            # also one a StepwisePipeline cannot step through because it sits
+            # in a nested pipeline; no match simply means none.
             step_adapter = resolve_step_adapter(
                 devices.final_estimator(self.estimator)
             )

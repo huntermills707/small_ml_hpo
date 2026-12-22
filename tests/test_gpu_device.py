@@ -87,6 +87,19 @@ def test_xgboost_trials_train_on_the_gpu(tmp_path, stepwise):
     assert not any("device" in name for name in search.best_params_)
 
 
+def test_nested_xgboost_trains_on_the_gpu(tmp_path):
+    require_xgboost_cuda()
+    from sklearn.pipeline import Pipeline
+    from xgboost import XGBRegressor
+
+    search = CVSearch(
+        pipe(Pipeline([("inner", XGBRegressor(n_estimators=5))])),
+        {"model__inner__max_depth": IntDistribution(2, 4)}, cv=2, n_trials=2,
+        resources_per_trial=GPU, **store(tmp_path)).fit(*data())
+    assert_trained_on(search, "xgboost", "cuda")
+    assert parent(search).params["refit_device"] == "cuda"
+
+
 @pytest.mark.parametrize("stepwise", [True, False])
 def test_skorch_trials_train_on_the_gpu(tmp_path, stepwise):
     require_torch_cuda()

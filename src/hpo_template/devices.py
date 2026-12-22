@@ -25,6 +25,8 @@ import sys
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from sklearn.pipeline import Pipeline
+
 CPU = "cpu"
 CUDA = "cuda"
 UNKNOWN = "unknown"
@@ -34,8 +36,11 @@ _GPU_DEVICE = re.compile(r"(cuda|gpu)(:\d+)?")
 
 
 def final_estimator(est: Any) -> Any:
-    """A pipeline's final step, or the bare estimator itself."""
-    return est.steps[-1][1] if hasattr(est, "steps") else est
+    """A pipeline's final step, through nested pipelines, or the bare
+    estimator itself."""
+    while isinstance(est, Pipeline):
+        est = est.steps[-1][1]
+    return est
 
 
 def _isinstance_of(obj: Any, module: str, cls: str) -> bool:
