@@ -17,14 +17,22 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 # Only files git tracks or would track, so nothing git-ignored (local
 # profiles with real credentials, run stores) leaves this machine.
-# Files deleted here since the last run stay on the host.
 cd "$ROOT"
-ssh "$HOST" mkdir -p "$DIR"
+files="$(mktemp)"
+trap 'rm -f "$files"' EXIT
 git ls-files -z --cached --others --exclude-standard \
   | while IFS= read -r -d '' f; do
       if [ -e "$f" ]; then printf '%s\0' "$f"; fi
-    done \
-  | rsync -a --from0 --files-from=- ./ "$HOST:$DIR/"
+    done | LC_ALL=C sort -zu > "$files"
+ssh "$HOST" mkdir -p "$DIR"
+rsync -a --from0 --files-from="$files" ./ "$HOST:$DIR/"
+# Files uploaded by an earlier run and since deleted here must not be tested.
+# Only those are removed: the host's own files (.venv, kubeconfig) stay.
+rsync -a "$files" "$HOST:$DIR/.uploaded-files.new"
+ssh "$HOST" "cd $(printf %q "$DIR") && touch .uploaded-files \
+  && LC_ALL=C comm -z -23 .uploaded-files .uploaded-files.new \
+    | xargs -0 -r rm -f -- \
+  && mv .uploaded-files.new .uploaded-files"
 
 ssh -o ServerAliveInterval=30 "$HOST" "DIR=$(printf %q "$DIR") KEEP=${KEEP:-} bash -s" <<'EOF'
 set -euo pipefail

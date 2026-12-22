@@ -48,7 +48,7 @@
 
 - [x] 7.1 Add `deploy/kind/up.sh --gpu`: GPUs passed to the kind node, the NVIDIA runtime and device plugin in the cluster, CUDA extras in the project image. Verify on the GPU host that the node advertises `nvidia.com/gpu: 2`
 - [x] 7.2 Add a `k8s` test running XGBoost and skorch trials on whole GPUs and XGBoost trials on half GPUs, on two GPU workers and a head without a GPU. Verify that every child run records `cuda`, that both workers were used and that `refit_device` is `cpu`
-- [ ] 7.3 Add `deploy/kind/test-remote.sh`. Verify that one run passes the `gpu` and `k8s` suites on the GPU host and removes the cluster
+- [x] 7.3 Add `deploy/kind/test-remote.sh`. Verify that one run passes the `gpu` and `k8s` suites on the GPU host and removes the cluster
 
 ## Workflow follow-up
 
